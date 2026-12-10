@@ -1,0 +1,219 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:conv="clr-namespace:AppleLive.App.Converters"
+             x:Class="AppleLive.App.App"
+             RequestedThemeVariant="Default">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.ThemeDictionaries>
+                <!-- Style C: Pro Cinema Dark Glass + iOS Photos -->
+                <ResourceDictionary x:Key="Dark">
+                    <Color x:Key="AppCanvasColor">#111318</Color>
+                    <Color x:Key="SidebarColor">#D9161920</Color>
+                    <Color x:Key="CardColor">#CC1C2029</Color>
+                    <Color x:Key="CardHoverColor">#E5232834</Color>
+                    <Color x:Key="CardBorderColor">#28FFFFFF</Color>
+                    <Color x:Key="SubtleSurfaceColor">#222733</Color>
+                    <Color x:Key="TilePlaceholderColor">#1E222B</Color>
+                    <Color x:Key="TextPrimaryColor">#F5F5F7</Color>
+                    <Color x:Key="TextSecondaryColor">#989EA9</Color>
+                    <Color x:Key="AccentColor">#0A84FF</Color>
+                    <Color x:Key="AccentHoverColor">#2C97FF</Color>
+                    <Color x:Key="AccentSoftColor">#2E0A84FF</Color>
+                    <Color x:Key="SuccessColor">#30D158</Color>
+                    <Color x:Key="SuccessSoftColor">#2630D158</Color>
+                    <Color x:Key="WarningColor">#FF9F0A</Color>
+                    <Color x:Key="WarningSoftColor">#26FF9F0A</Color>
+                    <Color x:Key="DangerColor">#FF453A</Color>
+                    <Color x:Key="GlassBarColor">#E61C202A</Color>
+                    <Color x:Key="BadgeGlassColor">#B812151C</Color>
+                    <Color x:Key="ControlBgColor">#1FFFFFFF</Color>
+                    <Color x:Key="ControlHoverBgColor">#2EFFFFFF</Color>
+                </ResourceDictionary>
+
+                <!-- iOS Photos Clean Translucent Light (when OS is in Light mode or switched manually) -->
+                <ResourceDictionary x:Key="Light">
+                    <Color x:Key="AppCanvasColor">#F5F6F8</Color>
+                    <Color x:Key="SidebarColor">#EBFFFFFF</Color>
+                    <Color x:Key="CardColor">#F5FFFFFF</Color>
+                    <Color x:Key="CardHoverColor">#FFFFFF</Color>
+                    <Color x:Key="CardBorderColor">#18000000</Color>
+                    <Color x:Key="SubtleSurfaceColor">#EAECEF</Color>
+                    <Color x:Key="TilePlaceholderColor">#E5E7EB</Color>
+                    <Color x:Key="TextPrimaryColor">#1D1D1F</Color>
+                    <Color x:Key="TextSecondaryColor">#6E6E73</Color>
+                    <Color x:Key="AccentColor">#007AFF</Color>
+                    <Color x:Key="AccentHoverColor">#0066D6</Color>
+                    <Color x:Key="AccentSoftColor">#1A007AFF</Color>
+                    <Color x:Key="SuccessColor">#34C759</Color>
+                    <Color x:Key="SuccessSoftColor">#1A34C759</Color>
+                    <Color x:Key="WarningColor">#FF9500</Color>
+                    <Color x:Key="WarningSoftColor">#1AFF9500</Color>
+                    <Color x:Key="DangerColor">#FF3B30</Color>
+                    <Color x:Key="GlassBarColor">#EBFFFFFF</Color>
+                    <Color x:Key="BadgeGlassColor">#B315181E</Color>
+                    <Color x:Key="ControlBgColor">#0E000000</Color>
+                    <Color x:Key="ControlHoverBgColor">#18000000</Color>
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+
+            <SolidColorBrush x:Key="AppCanvasBrush" Color="{DynamicResource AppCanvasColor}" />
+            <SolidColorBrush x:Key="SidebarBrush" Color="{DynamicResource SidebarColor}" />
+            <SolidColorBrush x:Key="CardBrush" Color="{DynamicResource CardColor}" />
+            <SolidColorBrush x:Key="CardHoverBrush" Color="{DynamicResource CardHoverColor}" />
+            <SolidColorBrush x:Key="CardBorderBrush" Color="{DynamicResource CardBorderColor}" />
+            <SolidColorBrush x:Key="SubtleSurfaceBrush" Color="{DynamicResource SubtleSurfaceColor}" />
+            <SolidColorBrush x:Key="TilePlaceholderBrush" Color="{DynamicResource TilePlaceholderColor}" />
+            <SolidColorBrush x:Key="TextPrimaryBrush" Color="{DynamicResource TextPrimaryColor}" />
+            <SolidColorBrush x:Key="TextSecondaryBrush" Color="{DynamicResource TextSecondaryColor}" />
+            <SolidColorBrush x:Key="AccentBrush" Color="{DynamicResource AccentColor}" />
+            <SolidColorBrush x:Key="AccentHoverBrush" Color="{DynamicResource AccentHoverColor}" />
+            <SolidColorBrush x:Key="AccentSoftBrush" Color="{DynamicResource AccentSoftColor}" />
+            <SolidColorBrush x:Key="SuccessBrush" Color="{DynamicResource SuccessColor}" />
+            <SolidColorBrush x:Key="SuccessSoftBrush" Color="{DynamicResource SuccessSoftColor}" />
+            <SolidColorBrush x:Key="WarningBrush" Color="{DynamicResource WarningColor}" />
+            <SolidColorBrush x:Key="WarningSoftBrush" Color="{DynamicResource WarningSoftColor}" />
+            <SolidColorBrush x:Key="DangerBrush" Color="{DynamicResource DangerColor}" />
+            <SolidColorBrush x:Key="GlassBarBrush" Color="{DynamicResource GlassBarColor}" />
+            <SolidColorBrush x:Key="BadgeGlassBrush" Color="{DynamicResource BadgeGlassColor}" />
+            <SolidColorBrush x:Key="ControlBgBrush" Color="{DynamicResource ControlBgColor}" />
+            <SolidColorBrush x:Key="ControlHoverBgBrush" Color="{DynamicResource ControlHoverBgColor}" />
+
+            <!-- Converters -->
+            <conv:ThumbPathToBitmapConverter x:Key="ThumbPathToBmp" />
+            <conv:DecodeResultToBitmapConverter x:Key="DecodeToBmp" />
+            <conv:EqualityToBoolConverter x:Key="EqToBool" />
+            <conv:CountGreaterThanZeroConverter x:Key="CountToBool" />
+            <conv:NullOrEmptyToBoolConverter x:Key="NotNullToBool" />
+            <conv:NullOrEmptyToBoolConverter x:Key="IsNullToBool" Invert="True" />
+            <conv:ThemeLabelConverter x:Key="ThemeLabel" />
+            <conv:EngineStateDotBrushConverter x:Key="EngineDotBrush" />
+
+            <!-- Vector Icon Geometries -->
+            <StreamGeometry x:Key="IconLiveCircle">M12,2 A10,10 0 1,1 11.99,2 Z M12,5.2 A6.8,6.8 0 1,0 12.01,5.2 Z M12,8.5 A3.5,3.5 0 1,1 11.99,8.5 Z</StreamGeometry>
+            <StreamGeometry x:Key="IconPhotos">M4,5 C4,3.895 4.895,3 6,3 L18,3 C19.105,3 20,3.895 20,5 L20,19 C20,20.105 19.105,21 18,21 L6,21 C4.895,21 4,20.105 4,19 Z M8.5,7.5 A1.5,1.5 0 1,0 8.5,10.5 A1.5,1.5 0 1,0 8.5,7.5 Z M5.5,18 L10.5,12.5 L13.8,15.8 L16.2,13.5 L18.5,18 Z</StreamGeometry>
+            <StreamGeometry x:Key="IconFolder">M3,6 C3,4.895 3.895,4 5,4 L9.5,4 L11.5,6.2 L19,6.2 C20.105,6.2 21,7.095 21,8.2 L21,18 C21,19.105 20.105,20 19,20 L5,20 C3.895,20 3,19.105 3,18 Z</StreamGeometry>
+            <StreamGeometry x:Key="IconBackup">M12,3 L12,14 M8,10 L12,14 L16,10 M5,16 L5,19 C5,19.55 5.45,20 6,20 L18,20 C18.55,20 19,19.55 19,19 L19,16</StreamGeometry>
+            <StreamGeometry x:Key="IconEngine">M9,3 L15,3 L15,5 L17,5 L17,3 L19,3 L19,7 L21,7 L21,9 L19,9 L19,15 L21,15 L21,17 L19,17 L19,21 L17,21 L17,19 L15,19 L15,21 L9,21 L9,19 L7,19 L7,21 L5,21 L5,17 L3,17 L3,15 L5,15 L5,9 L3,9 L3,7 L5,7 L5,3 L7,3 L7,5 L9,5 Z M8,8 L8,16 L16,16 L16,8 Z</StreamGeometry>
+            <StreamGeometry x:Key="IconSettings">M12,8.5 A3.5,3.5 0 1,0 12,15.5 A3.5,3.5 0 1,0 12,8.5 Z M19.4,13 L21,12 L19.4,11 L18.7,8.8 L20,7.2 L18.4,5.6 L16.8,6.9 L14.6,6.2 L14,4.2 L12,4 L10,4.2 L9.4,6.2 L7.2,6.9 L5.6,5.6 L4,7.2 L5.3,8.8 L4.6,11 L3,12 L4.6,13 L5.3,15.2 L4,16.8 L5.6,18.4 L7.2,17.1 L9.4,17.8 L10,19.8 L12,20 L14,19.8 L14.6,17.8 L16.8,17.1 L18.4,18.4 L20,16.8 L18.7,15.2 Z</StreamGeometry>
+            <StreamGeometry x:Key="IconTheme">M12,3 A9,9 0 1,0 21,12 A7,7 0 0,1 12,3 Z</StreamGeometry>
+            <StreamGeometry x:Key="IconRefresh">M19,12 A7,7 0 1,1 17,7.05 M17,3.5 L17,7.5 L13,7.5</StreamGeometry>
+            <StreamGeometry x:Key="IconPlay">M7,5 L19,12 L7,19 Z</StreamGeometry>
+            <StreamGeometry x:Key="IconStop">M6,6 L18,6 L18,18 L6,18 Z</StreamGeometry>
+            <StreamGeometry x:Key="IconVolume">M4,9.5 L8,9.5 L13,5 L13,19 L8,14.5 L4,14.5 Z M16,8.5 A5,5 0 0,1 16,15.5 M18.5,6 A8.5,8.5 0 0,1 18.5,18</StreamGeometry>
+            <StreamGeometry x:Key="IconMute">M4,9.5 L8,9.5 L13,5 L13,19 L8,14.5 L4,14.5 Z M16,9 L21,15 M21,9 L16,15</StreamGeometry>
+            <StreamGeometry x:Key="IconArrowLeft">M15,18 L9,12 L15,6</StreamGeometry>
+            <StreamGeometry x:Key="IconArrowRight">M9,6 L15,12 L9,18</StreamGeometry>
+            <StreamGeometry x:Key="IconInfo">M12,2 A10,10 0 1,0 12,22 A10,10 0 1,0 12,2 Z M12,10.5 L12,16.5 M12,7.5 L12,8</StreamGeometry>
+            <StreamGeometry x:Key="IconCheck">M5,12.5 L9.5,17 L19,7.5</StreamGeometry>
+            <StreamGeometry x:Key="IconDownload">M12,4 L12,15 M7.5,10.5 L12,15 L16.5,10.5 M5,18.5 L19,18.5</StreamGeometry>
+            <StreamGeometry x:Key="IconSpeed">M12,4 A8,8 0 0,1 20,12 M12,12 L16.5,7.5 M5,16.5 A8,8 0 0,1 12,4</StreamGeometry>
+        </ResourceDictionary>
+    </Application.Resources>
+
+    <Application.Styles>
+        <FluentTheme />
+        <StyleInclude Source="avares://Avalonia.Controls.DataGrid/Themes/Fluent.xaml" />
+
+        <Style Selector="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+        </Style>
+
+        <Style Selector="Border.glass-card">
+            <Setter Property="Background" Value="{DynamicResource CardBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource CardBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="14" />
+            <Setter Property="Padding" Value="18" />
+        </Style>
+
+        <Style Selector="Button.ios-pill">
+            <Setter Property="Background" Value="{DynamicResource ControlBgBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource CardBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="10" />
+            <Setter Property="Padding" Value="13,7" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="FontWeight" Value="Medium" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="HorizontalContentAlignment" Value="Center" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+        </Style>
+        <Style Selector="Button.ios-pill:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource ControlHoverBgBrush}" />
+        </Style>
+
+        <Style Selector="Button.ios-primary">
+            <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
+            <Setter Property="Foreground" Value="White" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="CornerRadius" Value="10" />
+            <Setter Property="Padding" Value="14,7" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="HorizontalContentAlignment" Value="Center" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+        </Style>
+        <Style Selector="Button.ios-primary:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource AccentHoverBrush}" />
+            <Setter Property="Foreground" Value="White" />
+        </Style>
+
+        <Style Selector="Button.nav-item">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="CornerRadius" Value="10" />
+            <Setter Property="Padding" Value="12,9" />
+            <Setter Property="HorizontalAlignment" Value="Stretch" />
+            <Setter Property="HorizontalContentAlignment" Value="Left" />
+            <Setter Property="Cursor" Value="Hand" />
+        </Style>
+        <Style Selector="Button.nav-item:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource ControlBgBrush}" />
+        </Style>
+        <Style Selector="Button.nav-item.active /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+        </Style>
+        <Style Selector="Button.nav-item.active">
+            <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+        </Style>
+
+        <Style Selector="Button.filter-seg">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="Padding" Value="12,5" />
+            <Setter Property="FontSize" Value="12.5" />
+            <Setter Property="FontWeight" Value="Medium" />
+            <Setter Property="Cursor" Value="Hand" />
+        </Style>
+        <Style Selector="Button.filter-seg.active">
+            <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
+            <Setter Property="Foreground" Value="White" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+        </Style>
+        <Style Selector="Button.filter-seg.active:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
+            <Setter Property="Foreground" Value="White" />
+        </Style>
+
+        <Style Selector="Button.lightbox-glass">
+            <Setter Property="Background" Value="#8C1E222B" />
+            <Setter Property="Foreground" Value="White" />
+            <Setter Property="BorderBrush" Value="#30FFFFFF" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="18" />
+            <Setter Property="Padding" Value="14,7" />
+            <Setter Property="Cursor" Value="Hand" />
+        </Style>
+        <Style Selector="Button.lightbox-glass:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="#BA2C3240" />
+            <Setter Property="Foreground" Value="White" />
+        </Style>
+    </Application.Styles>
+</Application>

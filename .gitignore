@@ -1,0 +1,32 @@
+# .NET / Visual Studio / Rider
+bin/
+obj/
+.vs/
+.idea/
+*.user
+*.suo
+*.cache
+TestResults/
+*.trx
+*.coverage
+*.coveragexml
+publish/
+
+# OS / Temp
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+*.bak
+
+# Xcode / Swift
+DerivedData/
+.build/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# Local test libraries / runtime artifacts
+.local-photo-library/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

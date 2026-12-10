@@ -1,0 +1,1173 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="clr-namespace:AppleLive.Presentation.ViewModels;assembly=AppleLive.Presentation"
+        xmlns:models="clr-namespace:AppleLive.Core.Models;assembly=AppleLive.Core"
+        xmlns:controls="clr-namespace:AppleLive.App.Controls"
+        x:Class="AppleLive.App.Views.MainWindow"
+        Title="AppleLive · 本地照片与实况管理"
+        Width="1280"
+        Height="820"
+        MinWidth="980"
+        MinHeight="640"
+        Background="{DynamicResource AppCanvasBrush}"
+        Foreground="{DynamicResource TextPrimaryBrush}"
+        TransparencyLevelHint="Mica,AcrylicBlur,None"
+        ExtendClientAreaToDecorationsHint="True"
+        ExtendClientAreaTitleBarHeightHint="52"
+        KeyDown="Window_KeyDown">
+
+    <Grid RowDefinitions="52,Auto,*">
+        <!-- Custom Frameless iOS-Inspired Header Bar (right padding clears Windows min/max/close buttons) -->
+        <Border Grid.Row="0"
+                Background="{DynamicResource SidebarBrush}"
+                BorderBrush="{DynamicResource CardBorderBrush}"
+                BorderThickness="0,0,0,1"
+                Padding="16,0,150,0"
+                PointerPressed="HeaderBar_PointerPressed">
+            <DockPanel LastChildFill="False">
+                <!-- Left Brand -->
+                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center" Spacing="10">
+                    <Border Width="30" Height="30" CornerRadius="8" Background="{DynamicResource AccentBrush}">
+                        <PathIcon Data="{StaticResource IconLiveCircle}" Foreground="White" Width="17" Height="17" />
+                    </Border>
+                    <TextBlock Text="AppleLive" FontSize="15.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    <Border Background="{DynamicResource ControlBgBrush}" CornerRadius="6" Padding="7,2" VerticalAlignment="Center">
+                        <TextBlock Text="iPhone 原片图库" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" />
+                    </Border>
+                </StackPanel>
+
+                <!-- Right Status & Actions -->
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Spacing="8">
+                    <!-- Non-blocking Scan Progress Pill -->
+                    <Border Background="{DynamicResource AccentSoftBrush}"
+                            BorderBrush="{DynamicResource AccentBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10"
+                            Padding="10,4"
+                            IsVisible="{Binding IsScanning}">
+                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding ScanStatusText}" FontSize="12" Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center" />
+                            <Button Classes="ios-pill" Content="取消" Padding="8,2" FontSize="11.5" Command="{Binding CancelScanCommand}" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Library Online Pill -->
+                    <Border Background="{DynamicResource CardBrush}"
+                            BorderBrush="{DynamicResource CardBorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10"
+                            Padding="10,5">
+                        <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                            <Ellipse Width="7" Height="7"
+                                     Fill="{Binding IsLibraryOnline, Converter={StaticResource EngineDotBrush}}"
+                                     VerticalAlignment="Center" />
+                            <TextBlock Text="{Binding LibraryHeaderLabel}"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                       MaxWidth="240"
+                                       TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center" />
+                            <Border Background="{DynamicResource ControlBgBrush}" CornerRadius="6" Padding="6,2">
+                                <TextBlock Text="{Binding LibraryOnlineBadge}" FontSize="11" FontWeight="SemiBold" />
+                            </Border>
+                        </StackPanel>
+                    </Border>
+
+                    <Button Classes="ios-pill" Content="打开图库" Click="OpenLibrary_Click" />
+
+                    <Button Classes="ios-pill"
+                            Command="{Binding StartScanCommand}"
+                            IsEnabled="{Binding IsLibraryOnline}"
+                            ToolTip.Tip="重新扫描图库目录">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <PathIcon Data="{StaticResource IconRefresh}" Width="13" Height="13" />
+                            <TextBlock Text="刷新" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
+                    <Button Classes="ios-pill"
+                            Command="{Binding CycleThemeCommand}"
+                            ToolTip.Tip="切换主题（跟随系统 / 深色 / 浅色）">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <PathIcon Data="{StaticResource IconTheme}" Width="13" Height="13" />
+                            <TextBlock Text="{Binding ThemePreference, Converter={StaticResource ThemeLabel}}" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- Status / Offline Banner -->
+        <Border Grid.Row="1"
+                Background="{DynamicResource AccentSoftBrush}"
+                BorderBrush="{DynamicResource CardBorderBrush}"
+                BorderThickness="0,0,0,1"
+                Padding="16,8"
+                IsVisible="{Binding BannerMessage, Converter={StaticResource NotNullToBool}}">
+            <DockPanel>
+                <Button DockPanel.Dock="Right" Content="关闭" Classes="ios-pill" Padding="10,3" FontSize="12" Click="DismissBanner_Click" />
+                <TextBlock Text="{Binding BannerMessage}" Foreground="{DynamicResource TextPrimaryBrush}"
+                           TextWrapping="Wrap" VerticalAlignment="Center" FontSize="12.5" />
+            </DockPanel>
+        </Border>
+
+        <!-- Main Workspace -->
+        <Grid Grid.Row="2" ColumnDefinitions="224,*">
+            <!-- Left Frosted Navigation Sidebar -->
+            <Border Grid.Column="0"
+                    Background="{DynamicResource SidebarBrush}"
+                    BorderBrush="{DynamicResource CardBorderBrush}"
+                    BorderThickness="0,0,1,0"
+                    Padding="12,14">
+                <DockPanel>
+                    <!-- Top Nav Items -->
+                    <StackPanel DockPanel.Dock="Top" Spacing="4">
+                        <Button x:Name="NavTimelineBtn" Classes="nav-item active" Click="NavTab_Click" Tag="Timeline">
+                            <StackPanel Orientation="Horizontal" Spacing="10">
+                                <PathIcon Data="{StaticResource IconPhotos}" Width="16" Height="16" />
+                                <TextBlock Text="照片时间轴" FontSize="13.5" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+
+                        <Button x:Name="NavFoldersBtn" Classes="nav-item" Click="NavTab_Click" Tag="Folders">
+                            <StackPanel Orientation="Horizontal" Spacing="10">
+                                <PathIcon Data="{StaticResource IconFolder}" Width="16" Height="16" />
+                                <TextBlock Text="文件夹" FontSize="13.5" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+
+                        <Button x:Name="NavTasksBtn" Classes="nav-item" Click="NavTab_Click" Tag="Tasks">
+                            <StackPanel Orientation="Horizontal" Spacing="10">
+                                <PathIcon Data="{StaticResource IconBackup}" Width="16" Height="16" />
+                                <TextBlock Text="备份与恢复" FontSize="13.5" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+
+                        <Button x:Name="NavEnginesBtn" Classes="nav-item" HorizontalContentAlignment="Stretch" Click="NavTab_Click" Tag="Engines">
+                            <Grid ColumnDefinitions="Auto,*,Auto">
+                                <PathIcon Grid.Column="0" Data="{StaticResource IconEngine}" Width="16" Height="16" Margin="0,0,10,0" />
+                                <TextBlock Grid.Column="1" Text="依赖引擎" FontSize="13.5" VerticalAlignment="Center" />
+                                <Ellipse Grid.Column="2" Width="7" Height="7"
+                                         Fill="{Binding Engines.LibMpvReady, Converter={StaticResource EngineDotBrush}}"
+                                         VerticalAlignment="Center" />
+                            </Grid>
+                        </Button>
+                    </StackPanel>
+
+                    <!-- Bottom Pinned Settings + Engine Health Mini Card -->
+                    <StackPanel DockPanel.Dock="Bottom" Spacing="10" VerticalAlignment="Bottom">
+                        <Button Background="{DynamicResource CardBrush}"
+                                BorderBrush="{DynamicResource CardBorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="12"
+                                Padding="12,10"
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Stretch"
+                                Cursor="Hand"
+                                Command="{Binding SwitchToEnginesTabCommand}">
+                            <StackPanel Spacing="6">
+                                <TextBlock Text="核心依赖引擎状态" FontSize="11.5" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextSecondaryBrush}" />
+                                <Grid ColumnDefinitions="Auto,*,Auto">
+                                    <Ellipse Grid.Column="0" Width="7" Height="7" Margin="0,0,7,0"
+                                             Fill="{Binding Engines.LibMpvReady, Converter={StaticResource EngineDotBrush}}" />
+                                    <TextBlock Grid.Column="1" Text="libmpv" FontSize="12" />
+                                    <TextBlock Grid.Column="2" Text="{Binding Engines.LibMpvStatusShort}" FontSize="11"
+                                               Foreground="{DynamicResource TextSecondaryBrush}" />
+                                </Grid>
+                                <Grid ColumnDefinitions="Auto,*,Auto">
+                                    <Ellipse Grid.Column="0" Width="7" Height="7" Margin="0,0,7,0"
+                                             Fill="{Binding Engines.FfmpegReady, Converter={StaticResource EngineDotBrush}}" />
+                                    <TextBlock Grid.Column="1" Text="FFmpeg" FontSize="12" />
+                                    <TextBlock Grid.Column="2" Text="{Binding Engines.FfmpegStatusShort}" FontSize="11"
+                                               Foreground="{DynamicResource TextSecondaryBrush}" />
+                                </Grid>
+                            </StackPanel>
+                        </Button>
+
+                        <Button x:Name="NavSettingsBtn" Classes="nav-item" Click="NavTab_Click" Tag="Settings">
+                            <StackPanel Orientation="Horizontal" Spacing="10">
+                                <PathIcon Data="{StaticResource IconSettings}" Width="16" Height="16" />
+                                <TextBlock Text="偏好设置" FontSize="13.5" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+
+            <!-- Main Content Area -->
+            <Grid Grid.Column="1" Margin="20,16">
+                <!-- 1 & 2. Timeline + Folders Gallery View -->
+                <Grid x:Name="GalleryPanel" ColumnDefinitions="Auto,*" IsVisible="True">
+                    <!-- Folders Tree Sidebar (visible on Folders tab) -->
+                    <Border Grid.Column="0"
+                            Width="248"
+                            Margin="0,0,18,0"
+                            Classes="glass-card"
+                            Padding="12"
+                            IsVisible="{Binding ActiveTab, Converter={StaticResource EqToBool}, ConverterParameter=Folders}">
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Top" Spacing="8" Margin="0,0,0,10">
+                                <TextBlock Text="真实目录结构" FontWeight="SemiBold" FontSize="14" />
+                                <Button Classes="ios-pill" Content="在资源管理器中打开" Click="OpenFolderInExplorer_Click" HorizontalAlignment="Stretch" />
+                            </StackPanel>
+                            <TreeView ItemsSource="{Binding Folders.RootFolders}"
+                                      BorderThickness="0"
+                                      Background="Transparent"
+                                      SelectionChanged="FolderTree_SelectionChanged">
+                                <TreeView.ItemTemplate>
+                                    <TreeDataTemplate DataType="vm:FolderNodeViewModel" ItemsSource="{Binding Children}">
+                                        <TextBlock Text="{Binding DisplayTitle}" Padding="3,4" FontSize="12.5" />
+                                    </TreeDataTemplate>
+                                </TreeView.ItemTemplate>
+                            </TreeView>
+                        </DockPanel>
+                    </Border>
+
+                    <!-- Virtualized Photo Grid + Floating Multi-Select Bar -->
+                    <Grid Grid.Column="1" RowDefinitions="Auto,*">
+                        <DockPanel Grid.Row="0" Margin="0,0,0,14" LastChildFill="False">
+                            <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                                <TextBlock x:Name="GalleryHeadingText" Text="照片" FontSize="24" FontWeight="Bold" />
+                                <Border Background="{DynamicResource ControlBgBrush}" CornerRadius="8" Padding="9,3" VerticalAlignment="Center">
+                                    <TextBlock Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12">
+                                        <Run Text="已加载 " /><Run Text="{Binding Timeline.LoadedCount, Mode=OneWay}" /><Run Text=" 项" />
+                                    </TextBlock>
+                                </Border>
+                            </StackPanel>
+
+                            <!-- iOS Segmented Filter Pills -->
+                            <Border DockPanel.Dock="Right"
+                                    Background="{DynamicResource CardBrush}"
+                                    BorderBrush="{DynamicResource CardBorderBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="10"
+                                    Padding="3">
+                                <StackPanel Orientation="Horizontal" Spacing="2">
+                                    <Button x:Name="FilterAllBtn" Classes="filter-seg active" Content="全部" Click="MediaFilter_Click" Tag="All" />
+                                    <Button x:Name="FilterLiveBtn" Classes="filter-seg" Content="实况" Click="MediaFilter_Click" Tag="LivePhoto" />
+                                    <Button x:Name="FilterVideoBtn" Classes="filter-seg" Content="视频" Click="MediaFilter_Click" Tag="Video" />
+                                    <Button x:Name="FilterStillBtn" Classes="filter-seg" Content="照片" Click="MediaFilter_Click" Tag="Still" />
+                                </StackPanel>
+                            </Border>
+                        </DockPanel>
+
+                        <!-- Empty State Card -->
+                        <Border Grid.Row="1"
+                                Classes="glass-card"
+                                Padding="36"
+                                VerticalAlignment="Top"
+                                IsVisible="{Binding Timeline.IsEmpty}">
+                            <StackPanel HorizontalAlignment="Center" Spacing="8">
+                                <PathIcon Data="{StaticResource IconPhotos}" Width="34" Height="34" Foreground="{DynamicResource TextSecondaryBrush}" />
+                                <TextBlock Text="暂无可展示的媒体" FontSize="16" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                <TextBlock Text="点击右上角「打开图库」选择已有照片文件夹，或前往「备份与恢复」导入 iPhone 原片。"
+                                           Foreground="{DynamicResource TextSecondaryBrush}" HorizontalAlignment="Center" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Virtualized Photo Grid -->
+                        <ListBox Grid.Row="1"
+                                 x:Name="TimelineListBox"
+                                 ItemsSource="{Binding Timeline.Rows}"
+                                 BorderThickness="0"
+                                 Background="Transparent"
+                                 Padding="0,0,0,72"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                 ScrollViewer.ScrollChanged="TimelineList_ScrollChanged"
+                                 IsVisible="{Binding !Timeline.IsEmpty}">
+                            <ListBox.Styles>
+                                <Style Selector="ListBoxItem">
+                                    <Setter Property="Padding" Value="0" />
+                                    <Setter Property="Margin" Value="0" />
+                                    <Setter Property="Background" Value="Transparent" />
+                                    <Setter Property="BorderThickness" Value="0" />
+                                    <Setter Property="Focusable" Value="False" />
+                                </Style>
+                                <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter">
+                                    <Setter Property="Background" Value="Transparent" />
+                                </Style>
+                                <Style Selector="ListBoxItem:selected /template/ ContentPresenter">
+                                    <Setter Property="Background" Value="Transparent" />
+                                </Style>
+                            </ListBox.Styles>
+
+                            <ListBox.DataTemplates>
+                                <DataTemplate DataType="{x:Type vm:TimelineDateHeaderRow}">
+                                    <TextBlock Text="{Binding DateLabel}"
+                                               FontSize="15"
+                                               FontWeight="SemiBold"
+                                               Margin="4,10,0,8" />
+                                </DataTemplate>
+
+                                <DataTemplate DataType="{x:Type vm:TimelineAssetChunkRow}">
+                                    <ItemsControl ItemsSource="{Binding Tiles}">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <UniformGrid Columns="5" />
+                                            </ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate DataType="{x:Type vm:AssetTileViewModel}">
+                                                <Border Margin="4"
+                                                        Height="164"
+                                                        Background="{DynamicResource TilePlaceholderBrush}"
+                                                        CornerRadius="10"
+                                                        ClipToBounds="True"
+                                                        Cursor="Hand"
+                                                        BorderThickness="2"
+                                                        BorderBrush="Transparent"
+                                                        Classes.selected="{Binding IsSelected}"
+                                                        Loaded="TileBorder_Loaded"
+                                                        PointerEntered="TileBorder_PointerEntered"
+                                                        PointerExited="TileBorder_PointerExited"
+                                                        PointerReleased="TileBorder_PointerReleased">
+                                                    <Border.Styles>
+                                                        <Style Selector="Border.selected">
+                                                            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                                                        </Style>
+                                                    </Border.Styles>
+                                                    <Grid>
+                                                        <Image Stretch="UniformToFill"
+                                                               Source="{Binding ThumbnailPath, Converter={StaticResource ThumbPathToBmp}}" />
+
+                                                        <!-- Shared Single-Instance Hover Live Photo Player Host -->
+                                                        <Panel x:Name="HoverVideoHost" IsHitTestVisible="False" />
+
+                                                        <!-- Fallback Label When Thumbnail Not Yet Ready -->
+                                                        <TextBlock Text="{Binding FileName}"
+                                                                   Foreground="{DynamicResource TextSecondaryBrush}"
+                                                                   FontSize="11"
+                                                                   TextWrapping="Wrap"
+                                                                   Margin="10"
+                                                                   HorizontalAlignment="Center"
+                                                                   VerticalAlignment="Center"
+                                                                   IsVisible="{Binding ThumbnailPath, Converter={StaticResource IsNullToBool}}" />
+
+                                                        <!-- Top-Left iOS Frosted LIVE + HDR Badges -->
+                                                        <StackPanel HorizontalAlignment="Left"
+                                                                    VerticalAlignment="Top"
+                                                                    Margin="7"
+                                                                    Orientation="Horizontal"
+                                                                    Spacing="5">
+                                                            <Border Padding="7,3"
+                                                                    CornerRadius="10"
+                                                                    Background="{DynamicResource BadgeGlassBrush}"
+                                                                    Classes.playing="{Binding IsHoverPlaying}"
+                                                                    IsVisible="{Binding Summary.Kind, Converter={StaticResource EqToBool}, ConverterParameter=LivePhoto}">
+                                                                <Border.Styles>
+                                                                    <Style Selector="Border.playing">
+                                                                        <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
+                                                                    </Style>
+                                                                </Border.Styles>
+                                                                <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                                                    <PathIcon Data="{StaticResource IconLiveCircle}" Foreground="White" Width="11" Height="11" />
+                                                                    <TextBlock Text="实况" Foreground="White" FontSize="10.5" FontWeight="SemiBold" />
+                                                                </StackPanel>
+                                                            </Border>
+
+                                                            <Border Padding="6,3"
+                                                                    CornerRadius="9"
+                                                                    Background="{DynamicResource BadgeGlassBrush}"
+                                                                    IsVisible="{Binding IsHdr}">
+                                                                <TextBlock Text="{Binding HdrBadgeText}" Foreground="#FFD60A" FontSize="10.5" FontWeight="Bold" />
+                                                            </Border>
+                                                        </StackPanel>
+
+                                                        <!-- Top-Right Selection Toggle Button -->
+                                                        <Button HorizontalAlignment="Right"
+                                                                VerticalAlignment="Top"
+                                                                Margin="7"
+                                                                Width="24"
+                                                                Height="24"
+                                                                Padding="0"
+                                                                CornerRadius="12"
+                                                                BorderThickness="1.5"
+                                                                BorderBrush="White"
+                                                                Background="#66000000"
+                                                                Click="TileSelectToggle_Click"
+                                                                ToolTip.Tip="选择 / 取消选择">
+                                                            <Panel>
+                                                                <Border CornerRadius="12"
+                                                                        Background="{DynamicResource AccentBrush}"
+                                                                        IsVisible="{Binding IsSelected}" />
+                                                                <PathIcon Data="{StaticResource IconCheck}"
+                                                                          Foreground="White"
+                                                                          Width="12" Height="12"
+                                                                          IsVisible="{Binding IsSelected}" />
+                                                            </Panel>
+                                                        </Button>
+
+                                                        <!-- Bottom-Right Video Duration / Review Badge -->
+                                                        <Border HorizontalAlignment="Right"
+                                                                VerticalAlignment="Bottom"
+                                                                Margin="7"
+                                                                Padding="7,3"
+                                                                CornerRadius="8"
+                                                                Background="{DynamicResource BadgeGlassBrush}"
+                                                                IsVisible="{Binding Summary.Kind, Converter={StaticResource EqToBool}, ConverterParameter=Video}">
+                                                            <TextBlock Text="{Binding BadgeText}" Foreground="White" FontSize="11" FontWeight="Medium" />
+                                                        </Border>
+                                                    </Grid>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </DataTemplate>
+                            </ListBox.DataTemplates>
+                        </ListBox>
+
+                        <!-- Centered Floating iOS Glass Multi-Select Action Bar -->
+                        <Border Grid.Row="1"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Bottom"
+                                Margin="0,0,0,14"
+                                Background="{DynamicResource GlassBarBrush}"
+                                BorderBrush="{DynamicResource CardBorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="16"
+                                Padding="14,9"
+                                BoxShadow="0 10 30 0 #45000000"
+                                IsVisible="{Binding Timeline.SelectedCount, Converter={StaticResource CountToBool}}">
+                            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                <Border Background="{DynamicResource AccentSoftBrush}" CornerRadius="9" Padding="10,5">
+                                    <TextBlock Foreground="{DynamicResource AccentBrush}" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center">
+                                        <Run Text="已选 " /><Run Text="{Binding Timeline.SelectedCount, Mode=OneWay}" /><Run Text=" 项" />
+                                    </TextBlock>
+                                </Border>
+                                <Button Classes="ios-pill" Content="导出原片" Click="ExportSelection_Click" />
+                                <Button Classes="ios-primary" Content="打包恢复到 iPhone" Click="CreateRestoreBundle_Click" />
+                                <Button Classes="ios-pill" Content="取消选择" Click="ClearSelection_Click" />
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+                </Grid>
+
+                <!-- 3. Tasks View (USB Backup + iPhone Restore) -->
+                <ScrollViewer IsVisible="{Binding ActiveTab, Converter={StaticResource EqToBool}, ConverterParameter=Tasks}">
+                    <StackPanel MaxWidth="1020" Spacing="14" Margin="0,0,8,20">
+                        <TextBlock Text="iPhone 备份与原片恢复" FontSize="24" FontWeight="Bold" />
+
+                        <!-- Device & Import Card -->
+                        <Border Classes="glass-card">
+                            <StackPanel Spacing="12">
+                                <DockPanel LastChildFill="False">
+                                    <StackPanel DockPanel.Dock="Left" MaxWidth="560" Spacing="4">
+                                        <TextBlock Text="USB 原片增量备份（手机 → 当前图库）" FontSize="15.5" FontWeight="SemiBold" />
+                                        <TextBlock Text="{Binding Tasks.DeviceStatus.Message, FallbackValue='尚未检测设备'}"
+                                                   Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" />
+                                        <TextBlock Text="提示：连接后请解锁 iPhone 并点击「信任此电脑」；并在 iPhone「设置 → 照片 → 传输到 Mac 或 PC」勾选「保留原片」。"
+                                                   Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <Button Classes="ios-pill" Content="刷新设备" Command="{Binding Tasks.RefreshDeviceCommand}" />
+                                        <Button Classes="ios-pill" Content="试备前 20 组" Click="StartTrialImport_Click" IsEnabled="{Binding Tasks.IsNotBusy}" />
+                                        <Button Classes="ios-primary" Content="开始增量导入" Click="StartManualImport_Click" IsEnabled="{Binding Tasks.IsNotBusy}" />
+                                        <Button Classes="ios-pill" Content="取消" Command="{Binding Tasks.CancelImportCommand}" IsVisible="{Binding Tasks.IsBusy}" />
+                                    </StackPanel>
+                                </DockPanel>
+
+                                <CheckBox Content="连接已信任 iPhone 后自动增量导入到当前图库（需先确认目标路径，默认关闭）"
+                                          IsChecked="{Binding Tasks.AutoImportOnConnect, Mode=OneWay}"
+                                          Click="AutoImportCheckBox_Click" />
+
+                                <ProgressBar Height="6" Minimum="0" Maximum="1" Value="{Binding Tasks.ProgressRatio, Mode=OneWay}" />
+                                <TextBlock Text="{Binding Tasks.ProgressText}" FontSize="12.5" Foreground="{DynamicResource TextSecondaryBrush}" />
+                                <TextBlock Text="{Binding Tasks.StatusMessage}" Foreground="{DynamicResource DangerBrush}" TextWrapping="Wrap"
+                                           IsVisible="{Binding Tasks.StatusMessage, Converter={StaticResource NotNullToBool}}" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Import History -->
+                        <Border Classes="glass-card">
+                            <StackPanel Spacing="10">
+                                <DockPanel LastChildFill="False">
+                                    <TextBlock DockPanel.Dock="Left" Text="导入批次与单项状态" FontSize="15.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    <Button DockPanel.Dock="Right" Classes="ios-pill" Content="重试失败/待配对项" Click="RetryImportJob_Click" />
+                                </DockPanel>
+
+                                <ListBox ItemsSource="{Binding Tasks.ImportJobs}"
+                                         SelectedItem="{Binding Tasks.SelectedImportJob}"
+                                         SelectionChanged="ImportJobs_SelectionChanged"
+                                         MaxHeight="135"
+                                         CornerRadius="10">
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate DataType="{x:Type models:ImportJobRecord}">
+                                            <TextBlock Padding="4,2" FontSize="12.5">
+                                                <Run Text="{Binding StartedAtUtc, StringFormat='{}{0:yyyy-MM-dd HH:mm}'}" />
+                                                <Run Text=" · " /><Run Text="{Binding DeviceName}" />
+                                                <Run Text=" · 成功 " /><Run Text="{Binding SucceededItems}" />
+                                                <Run Text=" / 重复跳过 " /><Run Text="{Binding SkippedDuplicateItems}" />
+                                                <Run Text=" / 待配对 " /><Run Text="{Binding AwaitingPartnerItems}" />
+                                                <Run Text=" / 失败 " /><Run Text="{Binding FailedItems}" />
+                                            </TextBlock>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+
+                                <DataGrid ItemsSource="{Binding Tasks.SelectedImportItems}"
+                                          AutoGenerateColumns="False"
+                                          IsReadOnly="True"
+                                          Height="220"
+                                          GridLinesVisibility="Horizontal">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="文件名" Binding="{Binding FileName}" Width="160" />
+                                        <DataGridTextColumn Header="角色" Binding="{Binding Role}" Width="100" />
+                                        <DataGridTextColumn Header="状态" Binding="{Binding Status}" Width="130" />
+                                        <DataGridTextColumn Header="目标路径" Binding="{Binding TargetRelativePath}" Width="240" />
+                                        <DataGridTextColumn Header="说明/错误" Binding="{Binding ErrorMessage}" Width="*" />
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Restore History & Receipt Verification -->
+                        <Border Classes="glass-card">
+                            <StackPanel Spacing="10">
+                                <DockPanel LastChildFill="False">
+                                    <StackPanel DockPanel.Dock="Left" MaxWidth="680" Spacing="3">
+                                        <TextBlock Text="原片恢复到 iPhone「照片」任务" FontSize="15.5" FontWeight="SemiBold" />
+                                        <TextBlock Text="在照片时间轴多选后点击底部悬浮条「打包恢复到 iPhone」生成 ZIP64 恢复包，经 Apple Devices 传入 iOS 接收器后导回回执核验。"
+                                                   Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12.5" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                    <Button DockPanel.Dock="Right" Classes="ios-primary" Content="导入手机回执 (.json)" Click="ImportReceipt_Click" VerticalAlignment="Center" />
+                                </DockPanel>
+
+                                <ListBox ItemsSource="{Binding Tasks.RestoreJobs}"
+                                         SelectedItem="{Binding Tasks.SelectedRestoreJob}"
+                                         SelectionChanged="RestoreJobs_SelectionChanged"
+                                         MaxHeight="135"
+                                         CornerRadius="10">
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate DataType="{x:Type models:RestoreJobRecord}">
+                                            <TextBlock Padding="4,2" FontSize="12.5">
+                                                <Run Text="{Binding CreatedAtUtc, StringFormat='{}{0:yyyy-MM-dd HH:mm}'}" />
+                                                <Run Text=" · 成功 " /><Run Text="{Binding SucceededItems}" />
+                                                <Run Text=" / 待确认 " /><Run Text="{Binding AwaitingConfirmationItems}" />
+                                                <Run Text=" / 待核对 " /><Run Text="{Binding NeedsReviewItems}" />
+                                                <Run Text=" / 失败 " /><Run Text="{Binding FailedItems}" />
+                                                <Run Text=" · " /><Run Text="{Binding BundlePath}" />
+                                            </TextBlock>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+
+                                <DataGrid ItemsSource="{Binding Tasks.SelectedRestoreItems}"
+                                          AutoGenerateColumns="False"
+                                          IsReadOnly="True"
+                                          Height="220"
+                                          GridLinesVisibility="Horizontal">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="素材" Binding="{Binding DisplayName}" Width="160" />
+                                        <DataGridTextColumn Header="类型" Binding="{Binding Kind}" Width="90" />
+                                        <DataGridTextColumn Header="回执状态" Binding="{Binding Status}" Width="160" />
+                                        <DataGridTextColumn Header="iOS Photos ID" Binding="{Binding PhoneAssetLocalIdentifier}" Width="190" />
+                                        <DataGridTextColumn Header="备注" Binding="{Binding ErrorMessage}" Width="*" />
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+
+                <!-- 4. Core Dependency Engine Manager View -->
+                <ScrollViewer IsVisible="{Binding ActiveTab, Converter={StaticResource EqToBool}, ConverterParameter=Engines}">
+                    <StackPanel MaxWidth="1020" Spacing="14" Margin="0,0,8,20">
+                        <DockPanel LastChildFill="False">
+                            <StackPanel DockPanel.Dock="Left" Spacing="3">
+                                <TextBlock Text="核心依赖引擎管理" FontSize="24" FontWeight="Bold" />
+                                <TextBlock Text="检测并管理实况与高清视频组件：libmpv、FFmpeg、HEIC 图像解码与 Apple USB 驱动。"
+                                           Foreground="{DynamicResource TextSecondaryBrush}" FontSize="13" />
+                            </StackPanel>
+                            <Button DockPanel.Dock="Right"
+                                    Classes="ios-primary"
+                                    Command="{Binding Engines.RefreshEnginesCommand}"
+                                    VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <PathIcon Data="{StaticResource IconRefresh}" Foreground="White" Width="14" Height="14" />
+                                    <TextBlock Text="重新扫描检测引擎" Foreground="White" />
+                                </StackPanel>
+                            </Button>
+                        </DockPanel>
+
+                        <!-- Atomic Install Security Notice -->
+                        <Border Classes="glass-card" Padding="14">
+                            <StackPanel Orientation="Horizontal" Spacing="10">
+                                <PathIcon Data="{StaticResource IconInfo}" Foreground="{DynamicResource AccentBrush}" Width="18" Height="18" VerticalAlignment="Top" Margin="0,2,0,0" />
+                                <StackPanel Spacing="3">
+                                    <TextBlock FontSize="12.5" Text="一键安装使用锁定版本：下载后先校验 SHA-256，再解压、试运行验证，最后原子替换；任何一步失败都会保留原有版本。" TextWrapping="Wrap" />
+                                    <TextBlock FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}">
+                                        <Run Text="安装位置：" /><Run Text="{Binding Engines.ToolsDirectoryPath}" />
+                                    </TextBlock>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Engine Install Progress / Banner -->
+                        <Border Classes="glass-card" IsVisible="{Binding Engines.IsInstalling}">
+                            <StackPanel Spacing="8">
+                                <DockPanel LastChildFill="False">
+                                    <TextBlock DockPanel.Dock="Left" Text="{Binding Engines.InstallStageText}" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    <Button DockPanel.Dock="Right" Classes="ios-pill" Content="取消下载" Command="{Binding Engines.CancelInstallCommand}" />
+                                </DockPanel>
+                                <ProgressBar Height="6" Minimum="0" Maximum="1" Value="{Binding Engines.InstallProgressRatio}" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Classes="glass-card"
+                                Padding="12"
+                                Background="{DynamicResource AccentSoftBrush}"
+                                IsVisible="{Binding Engines.StatusBanner, Converter={StaticResource NotNullToBool}}">
+                            <TextBlock Text="{Binding Engines.StatusBanner}" TextWrapping="Wrap" FontSize="12.5" />
+                        </Border>
+
+                        <!-- 2x2 Engine Cards Grid -->
+                        <ItemsControl ItemsSource="{Binding Engines.Cards}">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <UniformGrid Columns="2" />
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate DataType="{x:Type vm:EngineCardViewModel}">
+                                    <Border Classes="glass-card" Margin="0,0,12,12">
+                                        <StackPanel Spacing="10">
+                                            <DockPanel LastChildFill="False">
+                                                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                                    <Ellipse Width="9" Height="9"
+                                                             Fill="{Binding Info.State, Converter={StaticResource EngineDotBrush}}" />
+                                                    <TextBlock Text="{Binding DisplayName}" FontSize="15.5" FontWeight="SemiBold" />
+                                                </StackPanel>
+
+                                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="6">
+                                                    <Border Background="{DynamicResource SuccessSoftBrush}" CornerRadius="7" Padding="8,2">
+                                                        <TextBlock Text="{Binding VersionPillText}" FontSize="11.5" FontWeight="SemiBold"
+                                                                   Foreground="{DynamicResource SuccessBrush}" />
+                                                    </Border>
+                                                    <Border Background="{DynamicResource ControlBgBrush}" CornerRadius="7" Padding="8,2">
+                                                        <TextBlock Text="{Binding StatusBadgeText}" FontSize="11.5" />
+                                                    </Border>
+                                                </StackPanel>
+                                            </DockPanel>
+
+                                            <TextBlock Text="{Binding Description}"
+                                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                                       FontSize="12.5"
+                                                       TextWrapping="Wrap" />
+
+                                            <!-- Capability Tags -->
+                                            <ItemsControl ItemsSource="{Binding Capabilities}">
+                                                <ItemsControl.ItemsPanel>
+                                                    <ItemsPanelTemplate>
+                                                        <WrapPanel Orientation="Horizontal" />
+                                                    </ItemsPanelTemplate>
+                                                </ItemsControl.ItemsPanel>
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Border Background="{DynamicResource SuccessSoftBrush}"
+                                                                CornerRadius="7"
+                                                                Padding="8,3"
+                                                                Margin="0,0,6,6">
+                                                            <StackPanel Orientation="Horizontal" Spacing="4">
+                                                                <PathIcon Data="{StaticResource IconCheck}" Foreground="{DynamicResource SuccessBrush}" Width="11" Height="11" />
+                                                                <TextBlock Text="{Binding}" FontSize="11.5" Foreground="{DynamicResource SuccessBrush}" />
+                                                            </StackPanel>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+
+                                            <!-- Active Path Pill -->
+                                            <Border Background="{DynamicResource SubtleSurfaceBrush}"
+                                                    CornerRadius="8"
+                                                    Padding="10,7">
+                                                <TextBlock Text="{Binding ActivePathDisplay}"
+                                                           FontSize="11.5"
+                                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                                           TextTrimming="CharacterEllipsis"
+                                                           ToolTip.Tip="{Binding ActivePathDisplay}" />
+                                            </Border>
+
+                                            <TextBlock Text="{Binding StatusMessage}"
+                                                       FontSize="11.5"
+                                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                                       TextWrapping="Wrap"
+                                                       IsVisible="{Binding StatusMessage, Converter={StaticResource NotNullToBool}}" />
+
+                                            <!-- Actions -->
+                                            <StackPanel Orientation="Horizontal" Spacing="8"
+                                                        IsVisible="{Binding CanOneClickInstall}">
+                                                <Button Classes="ios-primary"
+                                                        Content="{Binding InstallButtonText}"
+                                                        Click="InstallEngineCard_Click"
+                                                        Tag="{Binding}"
+                                                        IsEnabled="{Binding !$parent[Window].((vm:MainWindowViewModel)DataContext).Engines.IsInstalling}">
+                                                </Button>
+
+                                                <Button Classes="ios-pill"
+                                                        Content="自定义指定路径..."
+                                                        Click="BrowseCustomEnginePath_Click"
+                                                        Tag="{Binding}"
+                                                        IsVisible="{Binding CanConfigureCustomPath}" />
+
+                                                <Button Classes="ios-pill"
+                                                        Content="恢复自动探测"
+                                                        Click="ResetCustomEnginePath_Click"
+                                                        Tag="{Binding}"
+                                                        IsVisible="{Binding IsCustomPath}" />
+                                            </StackPanel>
+                                        </StackPanel>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+
+                        <!-- GitHub Domestic Download Mirror Card -->
+                        <Border Classes="glass-card">
+                            <StackPanel Spacing="10">
+                                <StackPanel Spacing="3">
+                                    <TextBlock Text="GitHub 国内下载加速镜像" FontSize="15.5" FontWeight="SemiBold" />
+                                    <TextBlock Text="从常用公益加速节点挑选，或手动输入您的私有镜像代理前缀。"
+                                               Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12.5" />
+                                </StackPanel>
+
+                                <Grid ColumnDefinitions="230,*,Auto,Auto" ColumnSpacing="10">
+                                    <ComboBox Grid.Column="0"
+                                              ItemsSource="{Binding Engines.MirrorPresets}"
+                                              SelectedItem="{Binding Engines.SelectedMirrorPreset}"
+                                              HorizontalAlignment="Stretch"
+                                              VerticalAlignment="Center">
+                                        <ComboBox.ItemTemplate>
+                                            <DataTemplate DataType="{x:Type models:MirrorPreset}">
+                                                <TextBlock Text="{Binding DisplayName}" />
+                                            </DataTemplate>
+                                        </ComboBox.ItemTemplate>
+                                    </ComboBox>
+
+                                    <TextBox Grid.Column="1"
+                                             Text="{Binding Engines.MirrorBaseUrl, Mode=TwoWay}"
+                                             Watermark="留空表示直接从 github.com 下载，例如 https://ghproxy.net/"
+                                             VerticalAlignment="Center" />
+
+                                    <Button Grid.Column="2"
+                                            Classes="ios-pill"
+                                            Content="保存镜像"
+                                            Command="{Binding Engines.SaveMirrorSettingsCommand}" />
+
+                                    <Button Grid.Column="3"
+                                            Classes="ios-pill"
+                                            Command="{Binding Engines.TestMirrorCommand}"
+                                            IsEnabled="{Binding !Engines.IsTestingMirror}">
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <PathIcon Data="{StaticResource IconSpeed}" Width="14" Height="14" />
+                                            <TextBlock Text="测试连通性" />
+                                        </StackPanel>
+                                    </Button>
+                                </Grid>
+
+                                <TextBlock Text="{Binding Engines.MirrorTestResult}"
+                                           FontSize="12.5"
+                                           Foreground="{DynamicResource AccentBrush}"
+                                           IsVisible="{Binding Engines.MirrorTestResult, Converter={StaticResource NotNullToBool}}" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+
+                <!-- 5. Settings View -->
+                <ScrollViewer IsVisible="{Binding ActiveTab, Converter={StaticResource EqToBool}, ConverterParameter=Settings}">
+                    <StackPanel MaxWidth="860" Spacing="14" Margin="0,0,8,20">
+                        <TextBlock Text="偏好设置与图库路径" FontSize="24" FontWeight="Bold" />
+
+                        <!-- Appearance / Theme Mode Card -->
+                        <Border Classes="glass-card">
+                            <DockPanel LastChildFill="False">
+                                <StackPanel DockPanel.Dock="Left" Spacing="3">
+                                    <TextBlock Text="外观主题" FontSize="15.5" FontWeight="SemiBold" />
+                                    <TextBlock Text="默认跟随 Windows 系统浅色/深色自动切换，也可手动锁定主题。"
+                                               Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12.5" />
+                                </StackPanel>
+
+                                <Border DockPanel.Dock="Right"
+                                        Background="{DynamicResource SubtleSurfaceBrush}"
+                                        CornerRadius="10"
+                                        Padding="3"
+                                        VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" Spacing="2">
+                                        <Button x:Name="ThemeSystemBtn" Classes="filter-seg" Content="跟随系统" Click="ThemeOption_Click" Tag="System" />
+                                        <Button x:Name="ThemeDarkBtn" Classes="filter-seg" Content="深色模式" Click="ThemeOption_Click" Tag="Dark" />
+                                        <Button x:Name="ThemeLightBtn" Classes="filter-seg" Content="浅色模式" Click="ThemeOption_Click" Tag="Light" />
+                                    </StackPanel>
+                                </Border>
+                            </DockPanel>
+                        </Border>
+
+                        <!-- Paths Card -->
+                        <Border Classes="glass-card">
+                            <Grid ColumnDefinitions="165,*,Auto" RowDefinitions="Auto,Auto,Auto,Auto,Auto" RowSpacing="10" ColumnSpacing="12">
+                                <TextBlock Grid.Row="0" Grid.Column="0" Text="当前工作目录" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding Settings.LibraryRootPath}" VerticalAlignment="Center" TextWrapping="Wrap" />
+                                <Button Grid.Row="0" Grid.Column="2" Classes="ios-pill" Content="打开" Click="OpenPath_Click" Tag="{Binding Settings.LibraryRootPath}" />
+
+                                <TextBlock Grid.Row="1" Grid.Column="0" Text="iPhone 导入原片目录" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding Settings.ManagedOriginalsPath}" VerticalAlignment="Center" TextWrapping="Wrap" />
+                                <Button Grid.Row="1" Grid.Column="2" Classes="ios-pill" Content="打开" Click="OpenPath_Click" Tag="{Binding Settings.ManagedOriginalsPath}" />
+
+                                <TextBlock Grid.Row="2" Grid.Column="0" Text="本地 SQLite 索引" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding Settings.DatabasePath}" VerticalAlignment="Center" TextWrapping="Wrap" />
+                                <Button Grid.Row="2" Grid.Column="2" Classes="ios-pill" Content="打开" Click="OpenPath_Click" Tag="{Binding Settings.DatabasePath}" />
+
+                                <TextBlock Grid.Row="3" Grid.Column="0" Text="缩略图缓存目录" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding Settings.CacheDirectoryPath}" VerticalAlignment="Center" TextWrapping="Wrap" />
+                                <Button Grid.Row="3" Grid.Column="2" Classes="ios-pill" Content="打开" Click="OpenPath_Click" Tag="{Binding Settings.CacheDirectoryPath}" />
+
+                                <TextBlock Grid.Row="4" Grid.Column="0" Text="诊断日志目录" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding Settings.LogsDirectoryPath}" VerticalAlignment="Center" TextWrapping="Wrap" />
+                                <Button Grid.Row="4" Grid.Column="2" Classes="ios-pill" Content="打开" Click="OpenPath_Click" Tag="{Binding Settings.LogsDirectoryPath}" />
+                            </Grid>
+                        </Border>
+
+                        <!-- Cache Maintenance Card -->
+                        <Border Classes="glass-card">
+                            <StackPanel Spacing="12">
+                                <DockPanel LastChildFill="False">
+                                    <StackPanel DockPanel.Dock="Left" Spacing="3">
+                                        <TextBlock Text="缓存与索引维护" FontSize="15.5" FontWeight="SemiBold" />
+                                        <TextBlock Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12.5">
+                                            <Run Text="当前缩略图缓存占用：" /><Run Text="{Binding Settings.CacheSizeDisplay, Mode=OneWay}" />
+                                        </TextBlock>
+                                    </StackPanel>
+                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="8">
+                                        <Button Classes="ios-pill" Content="清理缓存（不删原片）" Command="{Binding Settings.ClearCacheCommand}" />
+                                        <Button Classes="ios-pill" Content="从原文件夹重建索引" Command="{Binding Settings.RebuildIndexCommand}" />
+                                    </StackPanel>
+                                </DockPanel>
+
+                                <TextBlock Text="{Binding Settings.ActionMessage}" Foreground="{DynamicResource AccentBrush}"
+                                           IsVisible="{Binding Settings.ActionMessage, Converter={StaticResource NotNullToBool}}" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </Grid>
+        </Grid>
+
+        <!-- Full-Window Immersive iOS Glass Lightbox Overlay -->
+        <Grid Grid.Row="0" Grid.RowSpan="3"
+              Background="#F20B0D12"
+              IsVisible="{Binding Lightbox.IsOpen}">
+            <Grid RowDefinitions="Auto,Auto,*,Auto" Margin="22,30,22,18">
+                <!-- Lightbox Frosted Toolbar -->
+                <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto" Margin="0,0,0,8">
+                    <Button x:Name="LightboxCloseBtn" Grid.Column="0" Classes="lightbox-glass" Command="{Binding Lightbox.CloseCommand}">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <PathIcon Data="{StaticResource IconArrowLeft}" Foreground="White" Width="14" Height="14" />
+                            <TextBlock Text="返回" Foreground="White" FontWeight="Medium" />
+                        </StackPanel>
+                    </Button>
+
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding Lightbox.CaptionText}"
+                               Foreground="White"
+                               FontSize="13.5"
+                               FontWeight="SemiBold"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center" />
+
+                    <Button Grid.Column="2" Classes="lightbox-glass" Command="{Binding Lightbox.ToggleDetailsCommand}">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <PathIcon Data="{StaticResource IconInfo}" Foreground="White" Width="14" Height="14" />
+                            <TextBlock Text="详情" Foreground="White" FontWeight="Medium" />
+                        </StackPanel>
+                    </Button>
+                </Grid>
+
+                <!-- Always-Visible Basic Photo/Video Metadata Strip -->
+                <Border Grid.Row="1"
+                        HorizontalAlignment="Center"
+                        Margin="0,0,0,10"
+                        Padding="14,6"
+                        CornerRadius="14"
+                        Background="#991B1F29"
+                        BorderBrush="#24FFFFFF"
+                        BorderThickness="1"
+                        IsVisible="{Binding Lightbox.QuickInfoSummary, Converter={StaticResource NotNullToBool}}">
+                    <StackPanel Spacing="2" HorizontalAlignment="Center">
+                        <TextBlock Text="{Binding Lightbox.QuickInfoSummary}"
+                                   Foreground="#E5E7EB"
+                                   FontSize="12"
+                                   FontWeight="Medium"
+                                   HorizontalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Lightbox.QuickExposureSummary}"
+                                   Foreground="#9CA3AF"
+                                   FontSize="11"
+                                   HorizontalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis"
+                                   IsVisible="{Binding Lightbox.QuickExposureSummary, Converter={StaticResource NotNullToBool}}" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Lightbox Stage + Details Drawer -->
+                <Grid Grid.Row="2" ColumnDefinitions="*,Auto">
+                    <Grid Grid.Column="0">
+                        <Border Background="#14171F"
+                                BorderBrush="#24FFFFFF"
+                                BorderThickness="1"
+                                CornerRadius="16"
+                                ClipToBounds="True">
+                            <Grid>
+                                <!-- Static Cover Image (Photos + Live Photos + .MOV Video Poster) -->
+                                <Image Stretch="Uniform"
+                                       Source="{Binding Lightbox.DecodedImage, Converter={StaticResource DecodeToBmp}}" />
+
+                                <!-- Airspace-Free libmpv Video + Audio Player -->
+                                <controls:LibMpvVideoView x:Name="LightboxPlayer"
+                                                          IsVisible="{Binding Lightbox.IsPlaying}"
+                                                          HorizontalAlignment="Stretch"
+                                                          VerticalAlignment="Stretch" />
+
+                                <!-- Top-Left LIVE + HDR Pills When Applicable -->
+                                <StackPanel HorizontalAlignment="Left"
+                                            VerticalAlignment="Top"
+                                            Margin="14"
+                                            Orientation="Horizontal"
+                                            Spacing="6">
+                                    <Border Padding="10,5"
+                                            CornerRadius="12"
+                                            Background="#99141820"
+                                            BorderBrush="#2EFFFFFF"
+                                            BorderThickness="1"
+                                            IsVisible="{Binding Lightbox.IsVideoOrLive}">
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <PathIcon Data="{StaticResource IconLiveCircle}" Foreground="White" Width="13" Height="13" />
+                                            <TextBlock Text="{Binding Lightbox.KindDisplay}" Foreground="White" FontSize="12" FontWeight="SemiBold" />
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border Padding="8,5"
+                                            CornerRadius="12"
+                                            Background="#99141820"
+                                            BorderBrush="#2EFFFFFF"
+                                            BorderThickness="1"
+                                            IsVisible="{Binding Lightbox.IsHdr}">
+                                        <TextBlock Text="{Binding Lightbox.HdrBadgeText}" Foreground="#FFD60A" FontSize="12" FontWeight="Bold" />
+                                    </Border>
+                                </StackPanel>
+
+                                <!-- Left / Right Floating Navigation Arrows -->
+                                <Button HorizontalAlignment="Left"
+                                        VerticalAlignment="Center"
+                                        Margin="14,0,0,0"
+                                        Width="42" Height="42"
+                                        CornerRadius="21"
+                                        Classes="lightbox-glass"
+                                        Padding="0"
+                                        Command="{Binding Lightbox.PreviousCommand}"
+                                        IsEnabled="{Binding Lightbox.HasPrevious}">
+                                    <PathIcon Data="{StaticResource IconArrowLeft}" Foreground="White" Width="18" Height="18" />
+                                </Button>
+
+                                <Button HorizontalAlignment="Right"
+                                        VerticalAlignment="Center"
+                                        Margin="0,0,14,0"
+                                        Width="42" Height="42"
+                                        CornerRadius="21"
+                                        Classes="lightbox-glass"
+                                        Padding="0"
+                                        Command="{Binding Lightbox.NextCommand}"
+                                        IsEnabled="{Binding Lightbox.HasNext}">
+                                    <PathIcon Data="{StaticResource IconArrowRight}" Foreground="White" Width="18" Height="18" />
+                                </Button>
+
+                                <!-- Missing libmpv Engine Action Prompt -->
+                                <Border HorizontalAlignment="Center"
+                                        VerticalAlignment="Bottom"
+                                        Margin="16"
+                                        Padding="14,10"
+                                        CornerRadius="14"
+                                        Background="#E61E2430"
+                                        BorderBrush="#40FFFFFF"
+                                        BorderThickness="1"
+                                        IsVisible="{Binding Lightbox.IsEngineMissingPromptVisible}">
+                                    <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                                        <TextBlock Text="尚未安装 libmpv 播放引擎，安装后即可流畅播放实况与 HEVC 原声。"
+                                                   Foreground="White" VerticalAlignment="Center" />
+                                        <Button Classes="ios-primary" Content="前往「依赖引擎」一键安装" Command="{Binding Lightbox.GoToEnginesCommand}" />
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Friendly Error Badges -->
+                                <Border VerticalAlignment="Top"
+                                        HorizontalAlignment="Center"
+                                        Margin="14"
+                                        Padding="12,8"
+                                        CornerRadius="10"
+                                        Background="#D9202328"
+                                        IsVisible="{Binding Lightbox.ImageDecodeError, Converter={StaticResource NotNullToBool}}">
+                                    <TextBlock Text="{Binding Lightbox.ImageDecodeError}" Foreground="White" TextWrapping="Wrap" />
+                                </Border>
+
+                                <Border VerticalAlignment="Bottom"
+                                        HorizontalAlignment="Center"
+                                        Margin="14"
+                                        Padding="12,8"
+                                        CornerRadius="10"
+                                        Background="#D98B2A1E"
+                                        IsVisible="{Binding Lightbox.PlaybackError, Converter={StaticResource NotNullToBool}}">
+                                    <TextBlock Text="{Binding Lightbox.PlaybackError}" Foreground="White" TextWrapping="Wrap" />
+                                </Border>
+                            </Grid>
+                        </Border>
+                    </Grid>
+
+                    <!-- Collapsible Rich Details Drawer -->
+                    <Border Grid.Column="1"
+                            Width="290"
+                            Margin="14,0,0,0"
+                            Padding="16"
+                            CornerRadius="16"
+                            Background="#B81B1F29"
+                            BorderBrush="#2EFFFFFF"
+                            BorderThickness="1"
+                            IsVisible="{Binding Lightbox.IsDetailsOpen}">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto">
+                            <StackPanel Spacing="11">
+                                <TextBlock Text="媒体详细信息" Foreground="White" FontSize="15" FontWeight="SemiBold" />
+
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="文件名" Foreground="#9CA3AF" FontSize="11.5" />
+                                    <TextBlock Text="{Binding Lightbox.FileNamesDisplay}" Foreground="White" TextWrapping="Wrap" FontSize="12.5" />
+                                </StackPanel>
+
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="拍摄时间" Foreground="#9CA3AF" FontSize="11.5" />
+                                    <TextBlock Text="{Binding Lightbox.CaptureDateDisplay}" Foreground="White" FontSize="12.5" />
+                                </StackPanel>
+
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="拍摄设备" Foreground="#9CA3AF" FontSize="11.5" />
+                                    <TextBlock Text="{Binding Lightbox.CameraModelDisplay}" Foreground="White" FontSize="12.5" />
+                                </StackPanel>
+
+                                <StackPanel Spacing="2" IsVisible="{Binding Lightbox.LensDisplay, Converter={StaticResource NotNullToBool}}">
+                                    <TextBlock Text="镜头信息" Foreground="#9CA3AF" FontSize="11.5" />
+                                    <TextBlock Text="{Binding Lightbox.LensDisplay}" Foreground="White" TextWrapping="Wrap" FontSize="12.5" />
+                                </StackPanel>
+
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="分辨率" Foreground="#9CA3AF" FontSize="11.5" />
+                                    <TextBlock Text="{Binding Lightbox.ResolutionDisplay}" Foreground="White" FontSize="12.5" />
+                                </StackPanel>
+
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="文件体积" Foreground="#9CA3AF" FontSize="11.5" />
+                                    <TextBlock Text="{Binding Lightbox.FileSizeDisplay}" Foreground="White" TextWrapping="Wrap" FontSize="12.5" />
+                                </StackPanel>
+
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="格式与色彩 / HDR" Foreground="#9CA3AF" FontSize="11.5" />
+                                    <TextBlock Text="{Binding Lightbox.FormatAndHdrDisplay}" Foreground="White" TextWrapping="Wrap" FontSize="12.5" />
+                                </StackPanel>
+
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="曝光参数" Foreground="#9CA3AF" FontSize="11.5" />
+                                    <TextBlock Text="{Binding Lightbox.ExposureDisplay}" Foreground="White" TextWrapping="Wrap" FontSize="12.5" />
+                                </StackPanel>
+
+                                <StackPanel Spacing="2" IsVisible="{Binding Lightbox.DurationDisplay, Converter={StaticResource NotNullToBool}}">
+                                    <TextBlock Text="时长" Foreground="#9CA3AF" FontSize="11.5" />
+                                    <TextBlock Text="{Binding Lightbox.DurationDisplay}" Foreground="White" FontSize="12.5" />
+                                </StackPanel>
+
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="媒体类型" Foreground="#9CA3AF" FontSize="11.5" />
+                                    <TextBlock Text="{Binding Lightbox.KindDisplay}" Foreground="White" FontSize="12.5" />
+                                </StackPanel>
+
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="配对状态" Foreground="#9CA3AF" FontSize="11.5" />
+                                    <TextBlock Text="{Binding Lightbox.PairingDisplay}" Foreground="White" TextWrapping="Wrap" FontSize="12.5" />
+                                </StackPanel>
+
+                                <Button Classes="lightbox-glass"
+                                        Content="在资源管理器中定位"
+                                        HorizontalAlignment="Stretch"
+                                        Margin="0,6,0,0"
+                                        Click="OpenPath_Click"
+                                        Tag="{Binding Lightbox.PrimaryFullPath}"
+                                        IsVisible="{Binding Lightbox.PrimaryFullPath, Converter={StaticResource NotNullToBool}}" />
+                            </StackPanel>
+                        </ScrollViewer>
+                    </Border>
+                </Grid>
+
+                <!-- Lightbox Footer: Floating Frosted Playback Capsule + Filmstrip -->
+                <StackPanel Grid.Row="3" Margin="0,12,0,0" HorizontalAlignment="Center" Spacing="10">
+                    <Border Background="#991B1F2A"
+                            BorderBrush="#2EFFFFFF"
+                            BorderThickness="1"
+                            CornerRadius="20"
+                            Padding="12,6"
+                            HorizontalAlignment="Center"
+                            IsVisible="{Binding Lightbox.IsVideoOrLive}">
+                        <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                            <Button Classes="ios-primary" CornerRadius="14" Padding="14,6" Command="{Binding Lightbox.TogglePlayCommand}">
+                                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <PathIcon Data="{StaticResource IconPlay}" Foreground="White" Width="13" Height="13"
+                                              IsVisible="{Binding !Lightbox.IsPlaying}" />
+                                    <PathIcon Data="{StaticResource IconStop}" Foreground="White" Width="12" Height="12"
+                                              IsVisible="{Binding Lightbox.IsPlaying}" />
+                                    <TextBlock Text="播放画面与原声" Foreground="White" IsVisible="{Binding !Lightbox.IsPlaying}" />
+                                    <TextBlock Text="停止播放" Foreground="White" IsVisible="{Binding Lightbox.IsPlaying}" />
+                                </StackPanel>
+                            </Button>
+
+                            <Button Classes="lightbox-glass" CornerRadius="14" Padding="11,6" Command="{Binding Lightbox.ToggleMuteCommand}">
+                                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <PathIcon Data="{StaticResource IconVolume}" Foreground="White" Width="14" Height="14"
+                                              IsVisible="{Binding !Lightbox.IsMuted}" />
+                                    <PathIcon Data="{StaticResource IconMute}" Foreground="White" Width="14" Height="14"
+                                              IsVisible="{Binding Lightbox.IsMuted}" />
+                                    <TextBlock Text="有声" Foreground="White" IsVisible="{Binding !Lightbox.IsMuted}" />
+                                    <TextBlock Text="已静音" Foreground="White" IsVisible="{Binding Lightbox.IsMuted}" />
+                                </StackPanel>
+                            </Button>
+
+                            <Slider Width="110" Minimum="0" Maximum="1" VerticalAlignment="Center"
+                                    Value="{Binding Lightbox.Volume, Mode=TwoWay}" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Filmstrip -->
+                    <ItemsControl ItemsSource="{Binding Lightbox.FilmstripItems}" HorizontalAlignment="Center">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <StackPanel Orientation="Horizontal" Spacing="4" />
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate DataType="{x:Type vm:AssetTileViewModel}">
+                                <Border Width="52" Height="40" CornerRadius="6"
+                                        Background="#222630" ClipToBounds="True" Cursor="Hand"
+                                        BorderThickness="2"
+                                        BorderBrush="Transparent"
+                                        Classes.selected="{Binding IsSelected}"
+                                        Loaded="TileBorder_Loaded"
+                                        PointerReleased="FilmstripTile_PointerReleased">
+                                    <Border.Styles>
+                                        <Style Selector="Border.selected">
+                                            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                                        </Style>
+                                    </Border.Styles>
+                                    <Image Stretch="UniformToFill"
+                                           Source="{Binding ThumbnailPath, Converter={StaticResource ThumbPathToBmp}}" />
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
+            </Grid>
+        </Grid>
+    </Grid>
+</Window>

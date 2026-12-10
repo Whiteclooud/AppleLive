@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key>
+    <string>AppleLive 接收器</string>
+    <key>CFBundleIdentifier</key>
+    <string>org.applelive.receiver</string>
+    <key>CFBundleName</key>
+    <string>AppleLiveReceiver</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>AppleLive 需要访问您的「照片」以确认并核对恢复状态。</string>
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>AppleLive 需要将备份的原片照片、视频和实况照片写入系统「照片」。</string>
+</dict>
+</plist>
