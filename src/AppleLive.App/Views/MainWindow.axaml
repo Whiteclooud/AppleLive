@@ -923,6 +923,7 @@
 
                                 <!-- Airspace-Free libmpv Video + Audio Player -->
                                 <controls:LibMpvVideoView x:Name="LightboxPlayer"
+                                                          StageBackground="#14171F"
                                                           IsVisible="{Binding Lightbox.IsPlaying}"
                                                           HorizontalAlignment="Stretch"
                                                           VerticalAlignment="Stretch" />

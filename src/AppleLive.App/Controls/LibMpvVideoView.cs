@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using AppleLive.Core.Domain;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
@@ -155,6 +156,7 @@ public sealed class LibMpvVideoView : Control, IDisposable
     private WriteableBitmap? _bitmap;
     private int _videoWidth = 1280;
     private int _videoHeight = 720;
+    private int _videoRotationDegrees;
     private int _maxRenderDimension = 1920;
     private bool _hasVideoDimensions;
     private bool _firstFrameRaised;
@@ -164,6 +166,7 @@ public sealed class LibMpvVideoView : Control, IDisposable
     private long _sessionToken;
 
     public Stretch VideoStretch { get; set; } = Stretch.Uniform;
+    public IBrush? StageBackground { get; set; }
 
     public event EventHandler? PlaybackEnded;
     public event EventHandler? FirstFrameRendered;
@@ -203,6 +206,7 @@ public sealed class LibMpvVideoView : Control, IDisposable
             var token = Interlocked.Increment(ref _sessionToken);
             _stopping = false;
             _maxRenderDimension = Math.Max(120, maxRenderDimension);
+            Volatile.Write(ref _videoRotationDegrees, 0);
             _hasVideoDimensions = false;
             _firstFrameRaised = false;
 
@@ -226,6 +230,17 @@ public sealed class LibMpvVideoView : Control, IDisposable
                 api.SetOptionString(mpv, "audio-display", "no");
                 api.SetOptionString(mpv, "mute", isMuted ? "yes" : "no");
                 api.SetOptionString(mpv, "volume", ((int)Math.Round(Math.Clamp(volume, 0, 1) * 100)).ToString());
+
+                var videoBadge = MediaBadgeInspector.TryInspectFile(filePath);
+                if (videoBadge.IsHdr)
+                {
+                    // libmpv sw render target ignores GPU tone-mapping; zscale+hable converts 10-bit PQ/HLG cleanly to SDR.
+                    var hdrCap = Math.Clamp(_maxRenderDimension, 240, 1280);
+                    api.SetOptionString(
+                        mpv,
+                        "vf",
+                        $"lavfi=[zscale=w='if(gte(iw,ih),min(iw,{hdrCap}),-2)':h='if(gte(iw,ih),-2,min(ih,{hdrCap}))':t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p]");
+                }
 
                 var initHr = api.Initialize(mpv);
                 if (initHr < 0)
@@ -346,6 +361,7 @@ public sealed class LibMpvVideoView : Control, IDisposable
 
             _bitmap?.Dispose();
             _bitmap = null;
+            Volatile.Write(ref _videoRotationDegrees, 0);
             _hasVideoDimensions = false;
             _firstFrameRaised = false;
             Volatile.Write(ref _frameDirty, 0);
@@ -395,16 +411,38 @@ public sealed class LibMpvVideoView : Control, IDisposable
             return;
         }
 
-        var scale = VideoStretch == Stretch.UniformToFill
-            ? Math.Max(Bounds.Width / srcSize.Width, Bounds.Height / srcSize.Height)
-            : Math.Min(Bounds.Width / srcSize.Width, Bounds.Height / srcSize.Height);
-        var drawW = srcSize.Width * scale;
-        var drawH = srcSize.Height * scale;
-        var drawX = (Bounds.Width - drawW) / 2.0;
-        var drawY = (Bounds.Height - drawH) / 2.0;
+        var rot = Volatile.Read(ref _videoRotationDegrees);
+        var layout = VideoRenderGeometry.ComputeDrawLayout(
+            Bounds.Width,
+            Bounds.Height,
+            srcSize.Width,
+            srcSize.Height,
+            rot,
+            VideoStretch == Stretch.UniformToFill);
 
         using var clip = context.PushClip(new Rect(Bounds.Size));
-        context.DrawImage(bmp, new Rect(0, 0, srcSize.Width, srcSize.Height), new Rect(drawX, drawY, drawW, drawH));
+        if (StageBackground is not null)
+        {
+            context.FillRectangle(StageBackground, new Rect(Bounds.Size));
+        }
+
+        var srcRect = new Rect(0, 0, srcSize.Width, srcSize.Height);
+        var dstRect = new Rect(layout.DrawX, layout.DrawY, layout.DrawWidth, layout.DrawHeight);
+
+        if (layout.RotationDegrees != 0)
+        {
+            var cx = Bounds.Width / 2.0;
+            var cy = Bounds.Height / 2.0;
+            var transform = Matrix.CreateTranslation(-cx, -cy)
+                * Matrix.CreateRotation(layout.RotationDegrees * Math.PI / 180.0)
+                * Matrix.CreateTranslation(cx, cy);
+            using var rotState = context.PushTransform(transform);
+            context.DrawImage(bmp, srcRect, dstRect);
+        }
+        else
+        {
+            context.DrawImage(bmp, srcRect, dstRect);
+        }
     }
 
     public void Dispose()
@@ -461,14 +499,14 @@ public sealed class LibMpvVideoView : Control, IDisposable
                     new PixelSize(w, h),
                     new Vector(96, 96),
                     PixelFormat.Bgra8888,
-                    AlphaFormat.Opaque);
+                    AlphaFormat.Premul);
             }
 
             using var fb = _bitmap.Lock();
             var sizeBuf = new[] { w, h };
             var sizeHandle = GCHandle.Alloc(sizeBuf, GCHandleType.Pinned);
             var stridePtr = Marshal.AllocHGlobal(IntPtr.Size);
-            var formatPtr = Marshal.StringToCoTaskMemUTF8("bgr0");
+            var formatPtr = Marshal.StringToCoTaskMemUTF8("bgra");
             try
             {
                 Marshal.WriteIntPtr(stridePtr, (IntPtr)fb.RowBytes);
@@ -528,6 +566,12 @@ public sealed class LibMpvVideoView : Control, IDisposable
                     var scale = maxDim > cap ? (double)cap / maxDim : 1.0;
                     Volatile.Write(ref _videoWidth, Math.Max(64, (int)Math.Round(dw * scale)));
                     Volatile.Write(ref _videoHeight, Math.Max(64, (int)Math.Round(dh * scale)));
+                    if (api.GetPropertyInt64(mpv, "video-out-params/rotate", MpvFormatInt64, out var rawRot) < 0 &&
+                        api.GetPropertyInt64(mpv, "video-params/rotate", MpvFormatInt64, out rawRot) < 0)
+                    {
+                        rawRot = 0;
+                    }
+                    Volatile.Write(ref _videoRotationDegrees, VideoRenderGeometry.NormalizeRotationDegrees(rawRot));
                     Volatile.Write(ref _hasVideoDimensions, true);
                     OnMpvFrameReady();
                 }
