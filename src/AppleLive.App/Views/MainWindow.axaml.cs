@@ -150,7 +150,7 @@ public partial class MainWindow : Window
                 if (_vm.Lightbox.IsPlaying && _vm.Lightbox.PlaybackMediaUri is { } uri)
                 {
                     var libMpvDll = _engineManager.ResolveLibMpvDllPath();
-                    LightboxPlayer.Play(uri.LocalPath, libMpvDll, _vm.Lightbox.Volume, _vm.Lightbox.IsMuted);
+                    LightboxPlayer.Play(uri.LocalPath, libMpvDll, _vm.Lightbox.Volume, _vm.Lightbox.IsMuted, maxRenderDimension: 1440);
                 }
                 else
                 {
@@ -357,7 +357,7 @@ public partial class MainWindow : Window
         _activeHoverHost = host;
         _activeHoverTile = tile;
         tile.IsHoverPlaying = true;
-        _hoverPlayer.Play(videoAbs, libMpvDll, volume: 0, isMuted: true, loop: true, maxRenderDimension: 540);
+        _hoverPlayer.Play(videoAbs, libMpvDll, volume: 0, isMuted: true, loop: true, maxRenderDimension: 480);
     }
 
     private void TileBorder_PointerExited(object? sender, PointerEventArgs e)

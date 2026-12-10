@@ -23,6 +23,7 @@ public sealed class LibMpvVideoView : Control, IDisposable
 
     private const int MpvRenderParamInvalid = 0;
     private const int MpvRenderParamApiType = 1;
+    private const int MpvRenderParamBlockForTargetTime = 12;
     private const int MpvRenderParamSwSize = 17;
     private const int MpvRenderParamSwFormat = 18;
     private const int MpvRenderParamSwStride = 19;
@@ -74,6 +75,9 @@ public sealed class LibMpvVideoView : Control, IDisposable
     private delegate int MpvRenderContextRenderFn(IntPtr ctx, [In] MpvRenderParam[] parameters);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void MpvRenderContextReportSwapFn(IntPtr ctx);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void MpvRenderContextFreeFn(IntPtr ctx);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -117,6 +121,7 @@ public sealed class LibMpvVideoView : Control, IDisposable
         public readonly MpvRenderContextSetUpdateCallbackFn RenderContextSetUpdateCallback;
         public readonly MpvRenderContextUpdateFn RenderContextUpdate;
         public readonly MpvRenderContextRenderFn RenderContextRender;
+        public readonly MpvRenderContextReportSwapFn RenderContextReportSwap;
         public readonly MpvRenderContextFreeFn RenderContextFree;
 
         public NativeMpvApi(string dllPath, IntPtr handle)
@@ -137,6 +142,7 @@ public sealed class LibMpvVideoView : Control, IDisposable
             RenderContextSetUpdateCallback = GetProc<MpvRenderContextSetUpdateCallbackFn>(handle, "mpv_render_context_set_update_callback");
             RenderContextUpdate = GetProc<MpvRenderContextUpdateFn>(handle, "mpv_render_context_update");
             RenderContextRender = GetProc<MpvRenderContextRenderFn>(handle, "mpv_render_context_render");
+            RenderContextReportSwap = GetProc<MpvRenderContextReportSwapFn>(handle, "mpv_render_context_report_swap");
             RenderContextFree = GetProc<MpvRenderContextFreeFn>(handle, "mpv_render_context_free");
         }
 
@@ -148,12 +154,21 @@ public sealed class LibMpvVideoView : Control, IDisposable
     }
 
     private readonly object _renderLock = new();
+    private readonly object _frameSwapLock = new();
     private NativeMpvApi? _api;
     private IntPtr _mpv;
     private IntPtr _renderCtx;
     private Thread? _eventThread;
+    private Thread? _renderThread;
+    private AutoResetEvent? _frameSignal;
     private MpvRenderUpdateFn? _updateCallbackDelegate;
     private WriteableBitmap? _bitmap;
+    private byte[]? _backPixels;
+    private byte[]? _readyPixels;
+    private byte[]? _presentPixels;
+    private int _readyWidth;
+    private int _readyHeight;
+    private bool _readyHasFrame;
     private int _videoWidth = 1280;
     private int _videoHeight = 720;
     private int _videoRotationDegrees;
@@ -161,8 +176,7 @@ public sealed class LibMpvVideoView : Control, IDisposable
     private bool _hasVideoDimensions;
     private bool _firstFrameRaised;
     private volatile bool _stopping;
-    private int _frameDirty;
-    private int _renderScheduled;
+    private int _presentScheduled;
     private long _sessionToken;
 
     public Stretch VideoStretch { get; set; } = Stretch.Uniform;
@@ -219,8 +233,12 @@ public sealed class LibMpvVideoView : Control, IDisposable
 
             try
             {
+                var videoBadge = MediaBadgeInspector.TryInspectFile(filePath);
                 api.SetOptionString(mpv, "vo", "libmpv");
-                api.SetOptionString(mpv, "hwdec", "auto-copy");
+                api.SetOptionString(mpv, "hwdec", videoBadge.IsHdr ? "auto-copy" : "no");
+                api.SetOptionString(mpv, "vd-lavc-threads", "0");
+                api.SetOptionString(mpv, "sws-scaler", "fast-bilinear");
+                api.SetOptionString(mpv, "sws-fast", "yes");
                 api.SetOptionString(mpv, "video-rotate", "auto");
                 api.SetOptionString(mpv, "tone-mapping", "hable");
                 api.SetOptionString(mpv, "loop-file", loop ? "inf" : "no");
@@ -231,7 +249,6 @@ public sealed class LibMpvVideoView : Control, IDisposable
                 api.SetOptionString(mpv, "mute", isMuted ? "yes" : "no");
                 api.SetOptionString(mpv, "volume", ((int)Math.Round(Math.Clamp(volume, 0, 1) * 100)).ToString());
 
-                var videoBadge = MediaBadgeInspector.TryInspectFile(filePath);
                 if (videoBadge.IsHdr)
                 {
                     // libmpv sw render target ignores GPU tone-mapping; zscale+hable converts 10-bit PQ/HLG cleanly to SDR.
@@ -276,10 +293,12 @@ public sealed class LibMpvVideoView : Control, IDisposable
                     return;
                 }
 
+                var frameSignal = new AutoResetEvent(false);
                 lock (_renderLock)
                 {
                     _mpv = mpv;
                     _renderCtx = renderCtx;
+                    _frameSignal = frameSignal;
                     _updateCallbackDelegate = _ => OnMpvFrameReady();
                     api.RenderContextSetUpdateCallback(renderCtx, _updateCallbackDelegate, IntPtr.Zero);
                 }
@@ -292,6 +311,13 @@ public sealed class LibMpvVideoView : Control, IDisposable
                     MediaFailed?.Invoke(this, $"无法打开媒体：{err}");
                     return;
                 }
+
+                _renderThread = new Thread(() => RunRenderLoop(api, renderCtx, frameSignal, token))
+                {
+                    IsBackground = true,
+                    Name = "AppleLive-LibMpvRender"
+                };
+                _renderThread.Start();
 
                 _eventThread = new Thread(() => RunEventLoop(api, mpv, token))
                 {
@@ -321,6 +347,8 @@ public sealed class LibMpvVideoView : Control, IDisposable
         IntPtr mpv;
         IntPtr renderCtx;
         Thread? eventThread;
+        Thread? renderThread;
+        AutoResetEvent? frameSignal;
 
         lock (_renderLock)
         {
@@ -328,10 +356,19 @@ public sealed class LibMpvVideoView : Control, IDisposable
             mpv = _mpv;
             renderCtx = _renderCtx;
             eventThread = _eventThread;
+            renderThread = _renderThread;
+            frameSignal = _frameSignal;
             _mpv = IntPtr.Zero;
             _renderCtx = IntPtr.Zero;
             _eventThread = null;
+            _renderThread = null;
+            _frameSignal = null;
             _updateCallbackDelegate = null;
+        }
+
+        if (frameSignal is not null)
+        {
+            try { frameSignal.Set(); } catch { /* ignore */ }
         }
 
         if (api is not null && mpv != IntPtr.Zero)
@@ -339,9 +376,14 @@ public sealed class LibMpvVideoView : Control, IDisposable
             try { api.Wakeup(mpv); } catch { /* ignore */ }
         }
 
+        if (renderThread is not null && renderThread.IsAlive && Thread.CurrentThread != renderThread)
+        {
+            renderThread.Join(800);
+        }
+
         if (eventThread is not null && eventThread.IsAlive && Thread.CurrentThread != eventThread)
         {
-            eventThread.Join(500);
+            eventThread.Join(800);
         }
 
         lock (_renderLock)
@@ -364,10 +406,20 @@ public sealed class LibMpvVideoView : Control, IDisposable
             Volatile.Write(ref _videoRotationDegrees, 0);
             _hasVideoDimensions = false;
             _firstFrameRaised = false;
-            Volatile.Write(ref _frameDirty, 0);
-            Volatile.Write(ref _renderScheduled, 0);
+            Volatile.Write(ref _presentScheduled, 0);
         }
 
+        lock (_frameSwapLock)
+        {
+            _backPixels = null;
+            _readyPixels = null;
+            _presentPixels = null;
+            _readyWidth = 0;
+            _readyHeight = 0;
+            _readyHasFrame = false;
+        }
+
+        frameSignal?.Dispose();
         InvalidateVisual();
     }
 
@@ -453,45 +505,145 @@ public sealed class LibMpvVideoView : Control, IDisposable
     private void OnMpvFrameReady()
     {
         if (_stopping) return;
-        Interlocked.Exchange(ref _frameDirty, 1);
-        if (Interlocked.CompareExchange(ref _renderScheduled, 1, 0) == 0)
+        try
         {
-            Dispatcher.UIThread.Post(RenderPendingFrame, DispatcherPriority.Render);
+            _frameSignal?.Set();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Player is stopping; ignore late callback.
         }
     }
 
-    private void RenderPendingFrame()
+    private void RunRenderLoop(NativeMpvApi api, IntPtr renderCtx, AutoResetEvent signal, long token)
     {
-        Interlocked.Exchange(ref _renderScheduled, 0);
+        var sizeBuf = new int[2];
+        var sizeHandle = GCHandle.Alloc(sizeBuf, GCHandleType.Pinned);
+        var stridePtr = Marshal.AllocHGlobal(IntPtr.Size);
+        var blockPtr = Marshal.AllocHGlobal(4);
+        Marshal.WriteInt32(blockPtr, 0);
+        var formatPtr = Marshal.StringToCoTaskMemUTF8("bgra");
+
+        try
+        {
+            while (!_stopping && Interlocked.Read(ref _sessionToken) == token)
+            {
+                signal.WaitOne(25);
+                if (_stopping || Interlocked.Read(ref _sessionToken) != token)
+                {
+                    break;
+                }
+
+                if (!Volatile.Read(ref _hasVideoDimensions))
+                {
+                    continue;
+                }
+
+                var updateFlags = api.RenderContextUpdate(renderCtx);
+                if ((updateFlags & 1UL) == 0)
+                {
+                    continue;
+                }
+
+                var w = Math.Max(64, Volatile.Read(ref _videoWidth) & ~1);
+                var h = Math.Max(64, Volatile.Read(ref _videoHeight) & ~1);
+                var stride = w * 4;
+                var requiredBytes = stride * h;
+
+                var back = _backPixels;
+                if (back is null || back.Length != requiredBytes)
+                {
+                    back = new byte[requiredBytes];
+                    _backPixels = back;
+                }
+
+                sizeBuf[0] = w;
+                sizeBuf[1] = h;
+                Marshal.WriteIntPtr(stridePtr, (IntPtr)stride);
+
+                var pixelHandle = GCHandle.Alloc(back, GCHandleType.Pinned);
+                int hr;
+                try
+                {
+                    var renderParams = new[]
+                    {
+                        new MpvRenderParam { Type = MpvRenderParamSwSize, Data = sizeHandle.AddrOfPinnedObject() },
+                        new MpvRenderParam { Type = MpvRenderParamSwFormat, Data = formatPtr },
+                        new MpvRenderParam { Type = MpvRenderParamSwStride, Data = stridePtr },
+                        new MpvRenderParam { Type = MpvRenderParamSwPointer, Data = pixelHandle.AddrOfPinnedObject() },
+                        new MpvRenderParam { Type = MpvRenderParamBlockForTargetTime, Data = blockPtr },
+                        new MpvRenderParam { Type = MpvRenderParamInvalid, Data = IntPtr.Zero }
+                    };
+
+                    hr = api.RenderContextRender(renderCtx, renderParams);
+                }
+                finally
+                {
+                    pixelHandle.Free();
+                }
+
+                api.RenderContextReportSwap(renderCtx);
+                if (hr < 0 || _stopping || Interlocked.Read(ref _sessionToken) != token)
+                {
+                    continue;
+                }
+
+                lock (_frameSwapLock)
+                {
+                    _backPixels = _readyPixels;
+                    _readyPixels = back;
+                    _readyWidth = w;
+                    _readyHeight = h;
+                    _readyHasFrame = true;
+                }
+
+                if (Interlocked.CompareExchange(ref _presentScheduled, 1, 0) == 0)
+                {
+                    Dispatcher.UIThread.Post(PresentLatestFrame, DispatcherPriority.Render);
+                }
+            }
+        }
+        finally
+        {
+            sizeHandle.Free();
+            Marshal.FreeHGlobal(stridePtr);
+            Marshal.FreeHGlobal(blockPtr);
+            Marshal.FreeCoTaskMem(formatPtr);
+        }
+    }
+
+    private void PresentLatestFrame()
+    {
+        Interlocked.Exchange(ref _presentScheduled, 0);
         if (_stopping) return;
 
-        var rendered = false;
+        byte[]? pixels;
+        int w;
+        int h;
+        lock (_frameSwapLock)
+        {
+            if (!_readyHasFrame || _readyPixels is null || _readyWidth <= 0 || _readyHeight <= 0)
+            {
+                return;
+            }
+
+            pixels = _readyPixels;
+            _readyPixels = _presentPixels;
+            _presentPixels = pixels;
+            w = _readyWidth;
+            h = _readyHeight;
+            _readyHasFrame = false;
+        }
+
+        var presented = false;
         var raiseFirstFrame = false;
         lock (_renderLock)
         {
-            if (_stopping || _api is null || _renderCtx == IntPtr.Zero)
+            if (_stopping || _renderCtx == IntPtr.Zero)
             {
                 return;
             }
 
-            if (Interlocked.Exchange(ref _frameDirty, 0) == 0)
-            {
-                return;
-            }
-
-            if (!Volatile.Read(ref _hasVideoDimensions))
-            {
-                return;
-            }
-
-            var updateFlags = _api.RenderContextUpdate(_renderCtx);
-            if ((updateFlags & 1UL) == 0)
-            {
-                return;
-            }
-
-            var w = Math.Max(64, Volatile.Read(ref _videoWidth));
-            var h = Math.Max(64, Volatile.Read(ref _videoHeight));
             if (_bitmap is null || _bitmap.PixelSize.Width != w || _bitmap.PixelSize.Height != h)
             {
                 _bitmap?.Dispose();
@@ -502,46 +654,47 @@ public sealed class LibMpvVideoView : Control, IDisposable
                     AlphaFormat.Premul);
             }
 
+            var srcStride = w * 4;
             using var fb = _bitmap.Lock();
-            var sizeBuf = new[] { w, h };
-            var sizeHandle = GCHandle.Alloc(sizeBuf, GCHandleType.Pinned);
-            var stridePtr = Marshal.AllocHGlobal(IntPtr.Size);
-            var formatPtr = Marshal.StringToCoTaskMemUTF8("bgra");
-            try
+            if (fb.RowBytes == srcStride)
             {
-                Marshal.WriteIntPtr(stridePtr, (IntPtr)fb.RowBytes);
-                var renderParams = new[]
+                Marshal.Copy(pixels, 0, fb.Address, srcStride * h);
+            }
+            else
+            {
+                var rowBytes = Math.Min(srcStride, fb.RowBytes);
+                for (var y = 0; y < h; y++)
                 {
-                    new MpvRenderParam { Type = MpvRenderParamSwSize, Data = sizeHandle.AddrOfPinnedObject() },
-                    new MpvRenderParam { Type = MpvRenderParamSwFormat, Data = formatPtr },
-                    new MpvRenderParam { Type = MpvRenderParamSwStride, Data = stridePtr },
-                    new MpvRenderParam { Type = MpvRenderParamSwPointer, Data = fb.Address },
-                    new MpvRenderParam { Type = MpvRenderParamInvalid, Data = IntPtr.Zero }
-                };
-
-                _api.RenderContextRender(_renderCtx, renderParams);
-                rendered = true;
-                if (!_firstFrameRaised)
-                {
-                    _firstFrameRaised = true;
-                    raiseFirstFrame = true;
+                    Marshal.Copy(pixels, y * srcStride, fb.Address + y * fb.RowBytes, rowBytes);
                 }
             }
-            finally
+
+            presented = true;
+            if (!_firstFrameRaised)
             {
-                sizeHandle.Free();
-                Marshal.FreeHGlobal(stridePtr);
-                Marshal.FreeCoTaskMem(formatPtr);
+                _firstFrameRaised = true;
+                raiseFirstFrame = true;
             }
         }
 
-        if (rendered)
+        if (presented)
         {
             InvalidateVisual();
             if (raiseFirstFrame)
             {
                 FirstFrameRendered?.Invoke(this, EventArgs.Empty);
             }
+        }
+
+        bool hasMore;
+        lock (_frameSwapLock)
+        {
+            hasMore = _readyHasFrame;
+        }
+
+        if (hasMore && !_stopping && Interlocked.CompareExchange(ref _presentScheduled, 1, 0) == 0)
+        {
+            Dispatcher.UIThread.Post(PresentLatestFrame, DispatcherPriority.Render);
         }
     }
 
