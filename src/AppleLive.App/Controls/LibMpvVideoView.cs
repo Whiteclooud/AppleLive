@@ -16,6 +16,8 @@ namespace AppleLive.App.Controls;
 public sealed class LibMpvVideoView : Control, IDisposable
 {
     private const int MpvFormatInt64 = 4;
+    private const int MpvEventIdShutdown = 1;
+    private const int MpvEventIdStartFile = 6;
     private const int MpvEventIdEndFile = 7;
     private const int MpvEventIdVideoReconfig = 17;
     private const int MpvEndFileReasonEof = 0;
@@ -46,6 +48,12 @@ public sealed class LibMpvVideoView : Control, IDisposable
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int MpvGetPropertyInt64Fn(IntPtr ctx, [MarshalAs(UnmanagedType.LPUTF8Str)] string name, int format, out long data);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr MpvGetPropertyStringFn(IntPtr ctx, [MarshalAs(UnmanagedType.LPUTF8Str)] string name);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void MpvFreeFn(IntPtr data);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate IntPtr MpvWaitEventFn(IntPtr ctx, double timeoutSeconds);
@@ -113,6 +121,8 @@ public sealed class LibMpvVideoView : Control, IDisposable
         public readonly MpvCommandFn Command;
         public readonly MpvSetPropertyStringFn SetPropertyString;
         public readonly MpvGetPropertyInt64Fn GetPropertyInt64;
+        public readonly MpvGetPropertyStringFn GetPropertyString;
+        public readonly MpvFreeFn Free;
         public readonly MpvWaitEventFn WaitEvent;
         public readonly MpvTerminateDestroyFn TerminateDestroy;
         public readonly MpvWakeupFn Wakeup;
@@ -134,6 +144,8 @@ public sealed class LibMpvVideoView : Control, IDisposable
             Command = GetProc<MpvCommandFn>(handle, "mpv_command");
             SetPropertyString = GetProc<MpvSetPropertyStringFn>(handle, "mpv_set_property_string");
             GetPropertyInt64 = GetProc<MpvGetPropertyInt64Fn>(handle, "mpv_get_property");
+            GetPropertyString = GetProc<MpvGetPropertyStringFn>(handle, "mpv_get_property_string");
+            Free = GetProc<MpvFreeFn>(handle, "mpv_free");
             WaitEvent = GetProc<MpvWaitEventFn>(handle, "mpv_wait_event");
             TerminateDestroy = GetProc<MpvTerminateDestroyFn>(handle, "mpv_terminate_destroy");
             Wakeup = GetProc<MpvWakeupFn>(handle, "mpv_wakeup");
@@ -156,6 +168,7 @@ public sealed class LibMpvVideoView : Control, IDisposable
     private readonly object _renderLock = new();
     private readonly object _frameSwapLock = new();
     private NativeMpvApi? _api;
+    private string? _engineDllPath;
     private IntPtr _mpv;
     private IntPtr _renderCtx;
     private Thread? _eventThread;
@@ -175,7 +188,10 @@ public sealed class LibMpvVideoView : Control, IDisposable
     private int _maxRenderDimension = 1920;
     private bool _hasVideoDimensions;
     private bool _firstFrameRaised;
-    private volatile bool _stopping;
+    private volatile bool _isPlaying;
+    private volatile bool _disposing;
+    private string? _activeFilePath;
+    private int _fileStartedForSession;
     private int _presentScheduled;
     private long _sessionToken;
 
@@ -195,141 +211,76 @@ public sealed class LibMpvVideoView : Control, IDisposable
         bool loop = false,
         int maxRenderDimension = 1920)
     {
-        Stop();
-
         if (string.IsNullOrWhiteSpace(libMpvDllPath) || !File.Exists(libMpvDllPath))
         {
+            Stop();
             EngineMissing?.Invoke(this, EventArgs.Empty);
             return;
         }
 
         if (!File.Exists(filePath))
         {
+            Stop();
             MediaFailed?.Invoke(this, "原始视频文件不存在或外置硬盘当前离线");
             return;
         }
 
         try
         {
-            if (!EnsureApiLoaded(libMpvDllPath, out var api))
+            if (!EnsureEngineReady(libMpvDllPath, out var api, out var mpv))
             {
                 EngineMissing?.Invoke(this, EventArgs.Empty);
                 return;
             }
 
-            var token = Interlocked.Increment(ref _sessionToken);
-            _stopping = false;
-            _maxRenderDimension = Math.Max(120, maxRenderDimension);
-            Volatile.Write(ref _videoRotationDegrees, 0);
-            _hasVideoDimensions = false;
-            _firstFrameRaised = false;
-
-            var mpv = api.Create();
-            if (mpv == IntPtr.Zero)
+            Interlocked.Increment(ref _sessionToken);
+            lock (_renderLock)
             {
-                MediaFailed?.Invoke(this, "libmpv 实例创建失败");
-                return;
+                _maxRenderDimension = Math.Max(120, maxRenderDimension);
+                Volatile.Write(ref _activeFilePath, filePath);
+                Volatile.Write(ref _fileStartedForSession, 0);
+                Volatile.Write(ref _videoRotationDegrees, 0);
+                Volatile.Write(ref _hasVideoDimensions, false);
+                _firstFrameRaised = false;
+                _isPlaying = true;
+                Volatile.Write(ref _presentScheduled, 0);
+                _bitmap?.Dispose();
+                _bitmap = null;
             }
 
-            try
+            lock (_frameSwapLock)
             {
-                var videoBadge = MediaBadgeInspector.TryInspectFile(filePath);
-                api.SetOptionString(mpv, "vo", "libmpv");
-                api.SetOptionString(mpv, "hwdec", videoBadge.IsHdr ? "auto-copy" : "no");
-                api.SetOptionString(mpv, "vd-lavc-threads", "0");
-                api.SetOptionString(mpv, "sws-scaler", "fast-bilinear");
-                api.SetOptionString(mpv, "sws-fast", "yes");
-                api.SetOptionString(mpv, "video-rotate", "auto");
-                api.SetOptionString(mpv, "tone-mapping", "hable");
-                api.SetOptionString(mpv, "loop-file", loop ? "inf" : "no");
-                api.SetOptionString(mpv, "keep-open", "no");
-                api.SetOptionString(mpv, "osc", "no");
-                api.SetOptionString(mpv, "osd-level", "0");
-                api.SetOptionString(mpv, "audio-display", "no");
-                api.SetOptionString(mpv, "mute", isMuted ? "yes" : "no");
-                api.SetOptionString(mpv, "volume", ((int)Math.Round(Math.Clamp(volume, 0, 1) * 100)).ToString());
-
-                if (videoBadge.IsHdr)
-                {
-                    // libmpv sw render target ignores GPU tone-mapping; zscale+hable converts 10-bit PQ/HLG cleanly to SDR.
-                    var hdrCap = Math.Clamp(_maxRenderDimension, 240, 1280);
-                    api.SetOptionString(
-                        mpv,
-                        "vf",
-                        $"lavfi=[zscale=w='if(gte(iw,ih),min(iw,{hdrCap}),-2)':h='if(gte(iw,ih),-2,min(ih,{hdrCap}))':t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p]");
-                }
-
-                var initHr = api.Initialize(mpv);
-                if (initHr < 0)
-                {
-                    var err = Marshal.PtrToStringUTF8(api.ErrorString(initHr)) ?? $"code {initHr}";
-                    api.TerminateDestroy(mpv);
-                    MediaFailed?.Invoke(this, $"libmpv 初始化失败：{err}");
-                    return;
-                }
-
-                var swTypePtr = Marshal.StringToCoTaskMemUTF8("sw");
-                IntPtr renderCtx;
-                int rcHr;
-                try
-                {
-                    var createParams = new[]
-                    {
-                        new MpvRenderParam { Type = MpvRenderParamApiType, Data = swTypePtr },
-                        new MpvRenderParam { Type = MpvRenderParamInvalid, Data = IntPtr.Zero }
-                    };
-                    rcHr = api.RenderContextCreate(out renderCtx, mpv, createParams);
-                }
-                finally
-                {
-                    Marshal.FreeCoTaskMem(swTypePtr);
-                }
-
-                if (rcHr < 0 || renderCtx == IntPtr.Zero)
-                {
-                    var err = Marshal.PtrToStringUTF8(api.ErrorString(rcHr)) ?? $"code {rcHr}";
-                    api.TerminateDestroy(mpv);
-                    MediaFailed?.Invoke(this, $"libmpv 渲染上下文创建失败：{err}");
-                    return;
-                }
-
-                var frameSignal = new AutoResetEvent(false);
-                lock (_renderLock)
-                {
-                    _mpv = mpv;
-                    _renderCtx = renderCtx;
-                    _frameSignal = frameSignal;
-                    _updateCallbackDelegate = _ => OnMpvFrameReady();
-                    api.RenderContextSetUpdateCallback(renderCtx, _updateCallbackDelegate, IntPtr.Zero);
-                }
-
-                var cmdHr = SendCommand(api, mpv, "loadfile", filePath, "replace");
-                if (cmdHr < 0)
-                {
-                    var err = Marshal.PtrToStringUTF8(api.ErrorString(cmdHr)) ?? $"code {cmdHr}";
-                    Stop();
-                    MediaFailed?.Invoke(this, $"无法打开媒体：{err}");
-                    return;
-                }
-
-                _renderThread = new Thread(() => RunRenderLoop(api, renderCtx, frameSignal, token))
-                {
-                    IsBackground = true,
-                    Name = "AppleLive-LibMpvRender"
-                };
-                _renderThread.Start();
-
-                _eventThread = new Thread(() => RunEventLoop(api, mpv, token))
-                {
-                    IsBackground = true,
-                    Name = "AppleLive-LibMpvEvents"
-                };
-                _eventThread.Start();
+                _readyHasFrame = false;
             }
-            catch
+
+            InvalidateVisual();
+
+            var videoBadge = MediaBadgeInspector.TryInspectFile(filePath);
+            api.SetPropertyString(mpv, "hwdec", videoBadge.IsHdr ? "auto-copy" : "no");
+            if (videoBadge.IsHdr)
             {
+                // libmpv sw render target ignores GPU tone-mapping; zscale+hable converts 10-bit PQ/HLG cleanly to SDR.
+                var hdrCap = Math.Clamp(_maxRenderDimension, 240, 1280);
+                api.SetPropertyString(
+                    mpv,
+                    "vf",
+                    $"lavfi=[zscale=w='if(gte(iw,ih),min(iw,{hdrCap}),-2)':h='if(gte(iw,ih),-2,min(ih,{hdrCap}))':t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p]");
+            }
+            else
+            {
+                api.SetPropertyString(mpv, "vf", string.Empty);
+            }
+
+            api.SetPropertyString(mpv, "loop-file", loop ? "inf" : "no");
+            api.SetPropertyString(mpv, "mute", isMuted ? "yes" : "no");
+            api.SetPropertyString(mpv, "volume", ((int)Math.Round(Math.Clamp(volume, 0, 1) * 100)).ToString());
+
+            var cmdHr = SendCommand(api, mpv, "loadfile", filePath, "replace");
+            if (cmdHr < 0)
+            {
+                var err = Marshal.PtrToStringUTF8(api.ErrorString(cmdHr)) ?? $"code {cmdHr}";
                 Stop();
-                throw;
+                MediaFailed?.Invoke(this, $"无法打开媒体：{err}");
             }
         }
         catch (Exception ex)
@@ -341,85 +292,34 @@ public sealed class LibMpvVideoView : Control, IDisposable
     public void Stop()
     {
         Interlocked.Increment(ref _sessionToken);
-        _stopping = true;
+        _isPlaying = false;
+        Volatile.Write(ref _hasVideoDimensions, false);
+        Volatile.Write(ref _fileStartedForSession, 0);
+        Volatile.Write(ref _activeFilePath, null);
+        Volatile.Write(ref _videoRotationDegrees, 0);
+        Volatile.Write(ref _presentScheduled, 0);
 
         NativeMpvApi? api;
         IntPtr mpv;
-        IntPtr renderCtx;
-        Thread? eventThread;
-        Thread? renderThread;
-        AutoResetEvent? frameSignal;
-
         lock (_renderLock)
         {
             api = _api;
             mpv = _mpv;
-            renderCtx = _renderCtx;
-            eventThread = _eventThread;
-            renderThread = _renderThread;
-            frameSignal = _frameSignal;
-            _mpv = IntPtr.Zero;
-            _renderCtx = IntPtr.Zero;
-            _eventThread = null;
-            _renderThread = null;
-            _frameSignal = null;
-            _updateCallbackDelegate = null;
-        }
-
-        if (frameSignal is not null)
-        {
-            try { frameSignal.Set(); } catch { /* ignore */ }
+            _bitmap?.Dispose();
+            _bitmap = null;
+            _firstFrameRaised = false;
         }
 
         if (api is not null && mpv != IntPtr.Zero)
         {
-            try { api.Wakeup(mpv); } catch { /* ignore */ }
-        }
-
-        if (renderThread is not null && renderThread.IsAlive && Thread.CurrentThread != renderThread)
-        {
-            renderThread.Join(800);
-        }
-
-        if (eventThread is not null && eventThread.IsAlive && Thread.CurrentThread != eventThread)
-        {
-            eventThread.Join(800);
-        }
-
-        lock (_renderLock)
-        {
-            if (api is not null)
-            {
-                if (renderCtx != IntPtr.Zero)
-                {
-                    try { api.RenderContextFree(renderCtx); } catch { /* ignore */ }
-                }
-
-                if (mpv != IntPtr.Zero)
-                {
-                    try { api.TerminateDestroy(mpv); } catch { /* ignore */ }
-                }
-            }
-
-            _bitmap?.Dispose();
-            _bitmap = null;
-            Volatile.Write(ref _videoRotationDegrees, 0);
-            _hasVideoDimensions = false;
-            _firstFrameRaised = false;
-            Volatile.Write(ref _presentScheduled, 0);
+            try { SendCommand(api, mpv, "stop"); } catch { /* ignore */ }
         }
 
         lock (_frameSwapLock)
         {
-            _backPixels = null;
-            _readyPixels = null;
-            _presentPixels = null;
-            _readyWidth = 0;
-            _readyHeight = 0;
             _readyHasFrame = false;
         }
 
-        frameSignal?.Dispose();
         InvalidateVisual();
     }
 
@@ -499,23 +399,231 @@ public sealed class LibMpvVideoView : Control, IDisposable
 
     public void Dispose()
     {
-        Stop();
+        ShutdownEngine();
+    }
+
+    private bool EnsureEngineReady(string libMpvDllPath, out NativeMpvApi api, out IntPtr mpv)
+    {
+        lock (_renderLock)
+        {
+            if (!_disposing &&
+                _api is not null &&
+                _mpv != IntPtr.Zero &&
+                _renderCtx != IntPtr.Zero &&
+                string.Equals(_engineDllPath, libMpvDllPath, StringComparison.OrdinalIgnoreCase))
+            {
+                api = _api;
+                mpv = _mpv;
+                return true;
+            }
+        }
+
+        ShutdownEngine();
+        _disposing = false;
+
+        if (!EnsureApiLoaded(libMpvDllPath, out api))
+        {
+            mpv = IntPtr.Zero;
+            return false;
+        }
+
+        var createdMpv = api.Create();
+        if (createdMpv == IntPtr.Zero)
+        {
+            MediaFailed?.Invoke(this, "libmpv 实例创建失败");
+            mpv = IntPtr.Zero;
+            return false;
+        }
+
+        try
+        {
+            api.SetOptionString(createdMpv, "idle", "yes");
+            api.SetOptionString(createdMpv, "vo", "libmpv");
+            api.SetOptionString(createdMpv, "vd-lavc-threads", "0");
+            api.SetOptionString(createdMpv, "sws-scaler", "fast-bilinear");
+            api.SetOptionString(createdMpv, "sws-fast", "yes");
+            api.SetOptionString(createdMpv, "video-rotate", "auto");
+            api.SetOptionString(createdMpv, "tone-mapping", "hable");
+            api.SetOptionString(createdMpv, "keep-open", "no");
+            api.SetOptionString(createdMpv, "osc", "no");
+            api.SetOptionString(createdMpv, "osd-level", "0");
+            api.SetOptionString(createdMpv, "audio-display", "no");
+
+            var initHr = api.Initialize(createdMpv);
+            if (initHr < 0)
+            {
+                var err = Marshal.PtrToStringUTF8(api.ErrorString(initHr)) ?? $"code {initHr}";
+                api.TerminateDestroy(createdMpv);
+                MediaFailed?.Invoke(this, $"libmpv 初始化失败：{err}");
+                mpv = IntPtr.Zero;
+                return false;
+            }
+
+            var swTypePtr = Marshal.StringToCoTaskMemUTF8("sw");
+            IntPtr renderCtx;
+            int rcHr;
+            try
+            {
+                var createParams = new[]
+                {
+                    new MpvRenderParam { Type = MpvRenderParamApiType, Data = swTypePtr },
+                    new MpvRenderParam { Type = MpvRenderParamInvalid, Data = IntPtr.Zero }
+                };
+                rcHr = api.RenderContextCreate(out renderCtx, createdMpv, createParams);
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem(swTypePtr);
+            }
+
+            if (rcHr < 0 || renderCtx == IntPtr.Zero)
+            {
+                var err = Marshal.PtrToStringUTF8(api.ErrorString(rcHr)) ?? $"code {rcHr}";
+                api.TerminateDestroy(createdMpv);
+                MediaFailed?.Invoke(this, $"libmpv 渲染上下文创建失败：{err}");
+                mpv = IntPtr.Zero;
+                return false;
+            }
+
+            var frameSignal = new AutoResetEvent(false);
+            lock (_renderLock)
+            {
+                _engineDllPath = libMpvDllPath;
+                _mpv = createdMpv;
+                _renderCtx = renderCtx;
+                _frameSignal = frameSignal;
+                _updateCallbackDelegate = _ => OnMpvFrameReady();
+                api.RenderContextSetUpdateCallback(renderCtx, _updateCallbackDelegate, IntPtr.Zero);
+            }
+
+            var capturedApi = api;
+            _renderThread = new Thread(() => RunRenderLoop(capturedApi, renderCtx, frameSignal))
+            {
+                IsBackground = true,
+                Name = "AppleLive-LibMpvRender"
+            };
+            _renderThread.Start();
+
+            _eventThread = new Thread(() => RunEventLoop(capturedApi, createdMpv))
+            {
+                IsBackground = true,
+                Name = "AppleLive-LibMpvEvents"
+            };
+            _eventThread.Start();
+
+            mpv = createdMpv;
+            return true;
+        }
+        catch
+        {
+            ShutdownEngine();
+            throw;
+        }
+    }
+
+    private void ShutdownEngine()
+    {
+        Interlocked.Increment(ref _sessionToken);
+        _disposing = true;
+        _isPlaying = false;
+        Volatile.Write(ref _hasVideoDimensions, false);
+        Volatile.Write(ref _fileStartedForSession, 0);
+        Volatile.Write(ref _activeFilePath, null);
+        Volatile.Write(ref _videoRotationDegrees, 0);
+        Volatile.Write(ref _presentScheduled, 0);
+
+        NativeMpvApi? api;
+        IntPtr mpv;
+        IntPtr renderCtx;
+        Thread? eventThread;
+        Thread? renderThread;
+        AutoResetEvent? frameSignal;
+
+        lock (_renderLock)
+        {
+            api = _api;
+            mpv = _mpv;
+            renderCtx = _renderCtx;
+            eventThread = _eventThread;
+            renderThread = _renderThread;
+            frameSignal = _frameSignal;
+            _mpv = IntPtr.Zero;
+            _renderCtx = IntPtr.Zero;
+            _engineDllPath = null;
+            _eventThread = null;
+            _renderThread = null;
+            _frameSignal = null;
+            _updateCallbackDelegate = null;
+        }
+
+        if (frameSignal is not null)
+        {
+            try { frameSignal.Set(); } catch { /* ignore */ }
+        }
+
+        if (api is not null && mpv != IntPtr.Zero)
+        {
+            try { api.Wakeup(mpv); } catch { /* ignore */ }
+        }
+
+        if (renderThread is not null && renderThread.IsAlive && Thread.CurrentThread != renderThread)
+        {
+            renderThread.Join(800);
+        }
+
+        if (eventThread is not null && eventThread.IsAlive && Thread.CurrentThread != eventThread)
+        {
+            eventThread.Join(800);
+        }
+
+        lock (_renderLock)
+        {
+            if (api is not null)
+            {
+                if (renderCtx != IntPtr.Zero)
+                {
+                    try { api.RenderContextFree(renderCtx); } catch { /* ignore */ }
+                }
+
+                if (mpv != IntPtr.Zero)
+                {
+                    try { api.TerminateDestroy(mpv); } catch { /* ignore */ }
+                }
+            }
+
+            _bitmap?.Dispose();
+            _bitmap = null;
+            _firstFrameRaised = false;
+        }
+
+        lock (_frameSwapLock)
+        {
+            _backPixels = null;
+            _readyPixels = null;
+            _presentPixels = null;
+            _readyWidth = 0;
+            _readyHeight = 0;
+            _readyHasFrame = false;
+        }
+
+        frameSignal?.Dispose();
+        InvalidateVisual();
     }
 
     private void OnMpvFrameReady()
     {
-        if (_stopping) return;
+        if (_disposing || !_isPlaying) return;
         try
         {
             _frameSignal?.Set();
         }
         catch (ObjectDisposedException)
         {
-            // Player is stopping; ignore late callback.
+            // Engine is shutting down; ignore late callback.
         }
     }
 
-    private void RunRenderLoop(NativeMpvApi api, IntPtr renderCtx, AutoResetEvent signal, long token)
+    private void RunRenderLoop(NativeMpvApi api, IntPtr renderCtx, AutoResetEvent signal)
     {
         var sizeBuf = new int[2];
         var sizeHandle = GCHandle.Alloc(sizeBuf, GCHandleType.Pinned);
@@ -526,19 +634,20 @@ public sealed class LibMpvVideoView : Control, IDisposable
 
         try
         {
-            while (!_stopping && Interlocked.Read(ref _sessionToken) == token)
+            while (!_disposing)
             {
-                signal.WaitOne(25);
-                if (_stopping || Interlocked.Read(ref _sessionToken) != token)
+                signal.WaitOne(_isPlaying ? 25 : 100);
+                if (_disposing)
                 {
                     break;
                 }
 
-                if (!Volatile.Read(ref _hasVideoDimensions))
+                if (!_isPlaying || !Volatile.Read(ref _hasVideoDimensions))
                 {
                     continue;
                 }
 
+                var renderSessionToken = Interlocked.Read(ref _sessionToken);
                 var updateFlags = api.RenderContextUpdate(renderCtx);
                 if ((updateFlags & 1UL) == 0)
                 {
@@ -583,13 +692,18 @@ public sealed class LibMpvVideoView : Control, IDisposable
                 }
 
                 api.RenderContextReportSwap(renderCtx);
-                if (hr < 0 || _stopping || Interlocked.Read(ref _sessionToken) != token)
+                if (hr < 0 || _disposing || !_isPlaying || Interlocked.Read(ref _sessionToken) != renderSessionToken)
                 {
                     continue;
                 }
 
                 lock (_frameSwapLock)
                 {
+                    if (!_isPlaying || Interlocked.Read(ref _sessionToken) != renderSessionToken)
+                    {
+                        continue;
+                    }
+
                     _backPixels = _readyPixels;
                     _readyPixels = back;
                     _readyWidth = w;
@@ -615,7 +729,7 @@ public sealed class LibMpvVideoView : Control, IDisposable
     private void PresentLatestFrame()
     {
         Interlocked.Exchange(ref _presentScheduled, 0);
-        if (_stopping) return;
+        if (_disposing || !_isPlaying) return;
 
         byte[]? pixels;
         int w;
@@ -639,7 +753,7 @@ public sealed class LibMpvVideoView : Control, IDisposable
         var raiseFirstFrame = false;
         lock (_renderLock)
         {
-            if (_stopping || _renderCtx == IntPtr.Zero)
+            if (_disposing || !_isPlaying || _renderCtx == IntPtr.Zero)
             {
                 return;
             }
@@ -692,25 +806,38 @@ public sealed class LibMpvVideoView : Control, IDisposable
             hasMore = _readyHasFrame;
         }
 
-        if (hasMore && !_stopping && Interlocked.CompareExchange(ref _presentScheduled, 1, 0) == 0)
+        if (hasMore && !_disposing && _isPlaying && Interlocked.CompareExchange(ref _presentScheduled, 1, 0) == 0)
         {
             Dispatcher.UIThread.Post(PresentLatestFrame, DispatcherPriority.Render);
         }
     }
 
-    private void RunEventLoop(NativeMpvApi api, IntPtr mpv, long token)
+    private void RunEventLoop(NativeMpvApi api, IntPtr mpv)
     {
-        while (!_stopping && Interlocked.Read(ref _sessionToken) == token)
+        while (!_disposing)
         {
             var evPtr = api.WaitEvent(mpv, 0.2);
-            if (evPtr == IntPtr.Zero || _stopping) break;
+            if (evPtr == IntPtr.Zero || _disposing) break;
 
             var ev = Marshal.PtrToStructure<MpvEvent>(evPtr);
             if (ev.EventId == 0) continue;
 
-            if (ev.EventId == MpvEventIdVideoReconfig)
+            if (ev.EventId == MpvEventIdStartFile)
             {
-                if (api.GetPropertyInt64(mpv, "dwidth", MpvFormatInt64, out var dw) >= 0 &&
+                var expectedPath = Volatile.Read(ref _activeFilePath);
+                var currentPath = TryGetPropertyString(api, mpv, "path");
+                if (_isPlaying && PathsMatch(currentPath, expectedPath))
+                {
+                    Volatile.Write(ref _fileStartedForSession, 1);
+                }
+            }
+            else if (ev.EventId == MpvEventIdVideoReconfig)
+            {
+                var expectedPath = Volatile.Read(ref _activeFilePath);
+                var currentPath = TryGetPropertyString(api, mpv, "path");
+                if (_isPlaying &&
+                    PathsMatch(currentPath, expectedPath) &&
+                    api.GetPropertyInt64(mpv, "dwidth", MpvFormatInt64, out var dw) >= 0 &&
                     api.GetPropertyInt64(mpv, "dheight", MpvFormatInt64, out var dh) >= 0 &&
                     dw > 0 && dh > 0)
                 {
@@ -731,38 +858,78 @@ public sealed class LibMpvVideoView : Control, IDisposable
             }
             else if (ev.EventId == MpvEventIdEndFile)
             {
-                if (ev.Data != IntPtr.Zero)
+                if (ev.Data != IntPtr.Zero &&
+                    _isPlaying &&
+                    Volatile.Read(ref _fileStartedForSession) == 1)
                 {
                     var endInfo = Marshal.PtrToStructure<MpvEventEndFile>(ev.Data);
-                    if (endInfo.Reason == MpvEndFileReasonEof && !_stopping && Interlocked.Read(ref _sessionToken) == token)
+                    var playToken = Interlocked.Read(ref _sessionToken);
+                    if (endInfo.Reason == MpvEndFileReasonEof)
                     {
                         Dispatcher.UIThread.Post(() =>
                         {
-                            if (!_stopping && Interlocked.Read(ref _sessionToken) == token)
+                            if (!_disposing && _isPlaying && Interlocked.Read(ref _sessionToken) == playToken)
                             {
                                 PlaybackEnded?.Invoke(this, EventArgs.Empty);
                             }
                         });
-                        break;
                     }
-                    else if (endInfo.Reason == MpvEndFileReasonError && !_stopping && Interlocked.Read(ref _sessionToken) == token)
+                    else if (endInfo.Reason == MpvEndFileReasonError)
                     {
                         var errText = Marshal.PtrToStringUTF8(api.ErrorString(endInfo.Error)) ?? $"错误码 {endInfo.Error}";
                         Dispatcher.UIThread.Post(() =>
                         {
-                            if (!_stopping && Interlocked.Read(ref _sessionToken) == token)
+                            if (!_disposing && _isPlaying && Interlocked.Read(ref _sessionToken) == playToken)
                             {
                                 MediaFailed?.Invoke(this, errText);
                             }
                         });
-                        break;
                     }
                 }
             }
-            else if (ev.EventId == 1) // MPV_EVENT_SHUTDOWN
+            else if (ev.EventId == MpvEventIdShutdown)
             {
                 break;
             }
+        }
+    }
+
+    private static string? TryGetPropertyString(NativeMpvApi api, IntPtr mpv, string name)
+    {
+        var ptr = api.GetPropertyString(mpv, name);
+        if (ptr == IntPtr.Zero) return null;
+        try
+        {
+            return Marshal.PtrToStringUTF8(ptr);
+        }
+        finally
+        {
+            api.Free(ptr);
+        }
+    }
+
+    private static bool PathsMatch(string? actualPath, string? expectedPath)
+    {
+        if (string.IsNullOrWhiteSpace(actualPath) || string.IsNullOrWhiteSpace(expectedPath))
+        {
+            return false;
+        }
+
+        if (string.Equals(actualPath, expectedPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        try
+        {
+            return string.Equals(
+                Path.GetFullPath(actualPath),
+                Path.GetFullPath(expectedPath),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
         }
     }
 
