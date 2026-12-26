@@ -21,6 +21,14 @@ public sealed record DeviceMediaCandidate(
     bool IsCloudOnlyOrUnreadable,
     string? UnreadableReason);
 
+public sealed record DeviceFolderBatch(
+    int FolderIndex,
+    int TotalFolders,
+    int TotalDeviceObjects,
+    string FolderPath,
+    int RawObjectCount,
+    IReadOnlyList<DeviceMediaCandidate> Candidates);
+
 public sealed record ImportPlanItem(
     Guid GroupId,
     AssetKind PlannedKind,
@@ -86,7 +94,16 @@ public sealed record ImportProgress(
     int FailedItems,
     string? CurrentFileName,
     long CurrentFileBytesCopied,
-    long CurrentFileTotalBytes);
+    long CurrentFileTotalBytes,
+    string? PhaseDescription = null,
+    int CurrentFolderIndex = 0,
+    int TotalFolders = 0,
+    string? CurrentFolderName = null,
+    int ScannedObjects = 0,
+    int TotalDeviceObjects = 0,
+    long TotalBytesCopiedSoFar = 0,
+    double BytesPerSecond = 0,
+    bool IsPaused = false);
 
 public sealed record GroupCommitJournal(
     Guid GroupId,
@@ -113,7 +130,8 @@ public sealed record GroupCommitFileEntry(
     string? AppleContentIdentifier,
     int? Width,
     int? Height,
-    double? DurationSeconds);
+    double? DurationSeconds,
+    DateTimeOffset? DeviceModifiedUtc = null);
 
 public sealed record RestoreRequest(
     LibraryId LibraryId,

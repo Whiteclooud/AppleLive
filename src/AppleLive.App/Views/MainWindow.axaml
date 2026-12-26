@@ -463,6 +463,7 @@
                                         <Button Classes="ios-pill" Content="刷新设备" Command="{Binding Tasks.RefreshDeviceCommand}" />
                                         <Button Classes="ios-pill" Content="试备前 20 组" Click="StartTrialImport_Click" IsEnabled="{Binding Tasks.IsNotBusy}" />
                                         <Button Classes="ios-primary" Content="开始增量导入" Click="StartManualImport_Click" IsEnabled="{Binding Tasks.IsNotBusy}" />
+                                        <Button Classes="ios-pill" Content="{Binding Tasks.PauseResumeButtonText}" Command="{Binding Tasks.TogglePauseImportCommand}" IsVisible="{Binding Tasks.IsBusy}" />
                                         <Button Classes="ios-pill" Content="取消" Command="{Binding Tasks.CancelImportCommand}" IsVisible="{Binding Tasks.IsBusy}" />
                                     </StackPanel>
                                 </DockPanel>

@@ -1,6 +1,8 @@
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using AppleLive.Core.Abstractions;
 using AppleLive.Core.Domain;
 using AppleLive.Core.Models;
 using AppleLive.Device.Windows.Simulated;
@@ -224,5 +226,242 @@ public sealed class TransactionalImportCoordinatorTests
             "*",
             SearchOption.AllDirectories);
         Assert.Equal(3, filesOnDisk.Length);
+    }
+
+    [Fact]
+    public async Task StreamingImport_CommitsFirstFolderBeforeSecondCompletes_AndReportsProgress()
+    {
+        using var ws = new TempTestWorkspace();
+        var f1 = Path.Combine(ws.DeviceDir, "202401__");
+        var f2 = Path.Combine(ws.DeviceDir, "202402__");
+        Directory.CreateDirectory(f1);
+        Directory.CreateDirectory(f2);
+        var p1 = Path.Combine(f1, "IMG_0401.JPG");
+        var p2 = Path.Combine(f2, "IMG_0402.JPG");
+        TestMediaFactory.WriteValidJpeg(p1, r: 10, g: 20, b: 30);
+        TestMediaFactory.WriteValidJpeg(p2, r: 40, g: 50, b: 60);
+
+        var paths = new AppDataPaths(ws.AppDataDir);
+        var monitor = new LibraryVolumeMonitor();
+        var clock = new SystemClock();
+        var store = new SqliteLibraryStore(paths, monitor, clock);
+        var lib = await store.RegisterOrOpenLibraryAsync(ws.LibraryDir, null);
+
+        var folder1CommittedBeforeFolder2 = false;
+        var source = new FakeStreamingPhoneSource(
+            new DeviceId("stream-dev"),
+            [
+                ("202401__", p1, new DateTimeOffset(2024, 1, 10, 8, 0, 0, TimeSpan.Zero)),
+                ("202402__", p2, new DateTimeOffset(2024, 2, 10, 8, 0, 0, TimeSpan.Zero))
+            ],
+            onBeforeFolderYield: async folder =>
+            {
+                if (folder == "202402__")
+                {
+                    var page = await store.QueryAsync(new AssetQuery(lib.Id, PageSize: 10));
+                    folder1CommittedBeforeFolder2 = page.Items.Any(a => a.PrimaryFileName == "IMG_0401.JPG");
+                }
+            });
+
+        var coordinator = new TransactionalImportCoordinator(
+            store, source, new MetadataExtractorReader(), monitor, clock, NullLogger<TransactionalImportCoordinator>.Instance);
+
+        var reports = new List<ImportProgress>();
+        var progress = new SyncProgress<ImportProgress>(reports.Add);
+        var job = await coordinator.RunStreamingImportAsync(lib, userConfirmedTargetDirectory: true, progress: progress);
+
+        Assert.True(folder1CommittedBeforeFolder2);
+        Assert.Equal(2, job.SucceededItems);
+        Assert.Equal(0, job.FailedItems);
+        Assert.Contains(reports, r => r.TotalFolders == 2 && r.TotalDeviceObjects == 2);
+    }
+
+    [Fact]
+    public async Task StreamingImport_SelfHealsSourceLinkAfterShaDedup_AndSecondReconnectSkipsWithZeroReads()
+    {
+        using var ws = new TempTestWorkspace();
+        var f1 = Path.Combine(ws.DeviceDir, "202403__");
+        Directory.CreateDirectory(f1);
+        var p1 = Path.Combine(f1, "IMG_0501.JPG");
+        TestMediaFactory.WriteValidJpeg(p1, r: 80, g: 60, b: 20);
+
+        var paths = new AppDataPaths(ws.AppDataDir);
+        var monitor = new LibraryVolumeMonitor();
+        var clock = new SystemClock();
+        var store = new SqliteLibraryStore(paths, monitor, clock);
+        var lib = await store.RegisterOrOpenLibraryAsync(ws.LibraryDir, null);
+
+        var source = new FakeStreamingPhoneSource(
+            new DeviceId("wpd-dev"),
+            [("202403__", p1, new DateTimeOffset(2024, 3, 5, 10, 0, 0, TimeSpan.Zero))]);
+        var coordinator = new TransactionalImportCoordinator(
+            store, source, new MetadataExtractorReader(), monitor, clock, NullLogger<TransactionalImportCoordinator>.Instance);
+
+        // Round 1: initial backup
+        var j1 = await coordinator.RunStreamingImportAsync(lib, userConfirmedTargetDirectory: true);
+        Assert.Equal(1, j1.SucceededItems);
+        Assert.Equal(1, source.OpenReadCount);
+
+        // Wipe SourceItems to simulate legacy volatile PTP SourceKey mismatch
+        var dbPath = paths.GetCatalogDbPath(lib.Id);
+        await using (var conn = new SqliteConnection($"Data Source={dbPath}"))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM SourceItems;";
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        // Round 2: reads once for SHA-256 authoritative dedup, skips writing, and self-heals SourceItems
+        source.OpenReadCount = 0;
+        var j2 = await coordinator.RunStreamingImportAsync(lib, userConfirmedTargetDirectory: true);
+        Assert.Equal(0, j2.SucceededItems);
+        Assert.Equal(1, j2.SkippedDuplicateItems);
+        Assert.Equal(1, source.OpenReadCount);
+
+        // Round 3: skips at 0 bytes with zero USB reads!
+        source.OpenReadCount = 0;
+        var j3 = await coordinator.RunStreamingImportAsync(lib, userConfirmedTargetDirectory: true);
+        Assert.Equal(0, j3.SucceededItems);
+        Assert.Equal(1, j3.SkippedDuplicateItems);
+        Assert.Equal(0, source.OpenReadCount);
+    }
+
+    [Fact]
+    public async Task StreamingImport_PauseAndCancel_PreservesCommittedFirstFolderAndCleansParts()
+    {
+        using var ws = new TempTestWorkspace();
+        var f1 = Path.Combine(ws.DeviceDir, "202404__");
+        var f2 = Path.Combine(ws.DeviceDir, "202405__");
+        Directory.CreateDirectory(f1);
+        Directory.CreateDirectory(f2);
+        var p1 = Path.Combine(f1, "IMG_0601.JPG");
+        var p2 = Path.Combine(f2, "IMG_0602.JPG");
+        TestMediaFactory.WriteValidJpeg(p1, r: 15, g: 75, b: 95);
+        TestMediaFactory.WriteValidJpeg(p2, r: 95, g: 15, b: 75);
+
+        var paths = new AppDataPaths(ws.AppDataDir);
+        var monitor = new LibraryVolumeMonitor();
+        var clock = new SystemClock();
+        var store = new SqliteLibraryStore(paths, monitor, clock);
+        var lib = await store.RegisterOrOpenLibraryAsync(ws.LibraryDir, null);
+
+        var pausedHit = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pauseArmed = 0;
+        using var cts = new CancellationTokenSource();
+        var source = new FakeStreamingPhoneSource(
+            new DeviceId("pause-dev"),
+            [
+                ("202404__", p1, new DateTimeOffset(2024, 4, 1, 9, 0, 0, TimeSpan.Zero)),
+                ("202405__", p2, new DateTimeOffset(2024, 5, 1, 9, 0, 0, TimeSpan.Zero))
+            ],
+            onBeforeFolderYield: folder =>
+            {
+                if (folder == "202405__")
+                {
+                    Volatile.Write(ref pauseArmed, 1);
+                }
+                return Task.CompletedTask;
+            });
+        var coordinator = new TransactionalImportCoordinator(
+            store, source, new MetadataExtractorReader(), monitor, clock, NullLogger<TransactionalImportCoordinator>.Instance);
+
+        var pauseGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var task = coordinator.RunStreamingImportAsync(
+            lib,
+            userConfirmedTargetDirectory: true,
+            waitIfPausedAsync: async ct =>
+            {
+                if (Volatile.Read(ref pauseArmed) == 1)
+                {
+                    pausedHit.TrySetResult(true);
+                    await pauseGate.Task.WaitAsync(ct);
+                }
+            },
+            cancellationToken: cts.Token);
+
+        await pausedHit.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cts.Cancel();
+        var job = await task;
+
+        Assert.True(job.IsCancelled);
+        Assert.Equal(1, job.SucceededItems);
+
+        var partFiles = Directory.GetFiles(
+            Path.Combine(ws.LibraryDir, ImportTargetPathPlanner.ManagedMetadataFolder),
+            "*.part",
+            SearchOption.AllDirectories);
+        Assert.Empty(partFiles);
+    }
+
+    private sealed class SyncProgress<T>(Action<T> handler) : IProgress<T>
+    {
+        public void Report(T value) => handler(value);
+    }
+
+    private sealed class FakeStreamingPhoneSource(
+        DeviceId deviceId,
+        IReadOnlyList<(string Folder, string FilePath, DateTimeOffset DeviceTimeUtc)> files,
+        Func<string, Task>? onBeforeFolderYield = null) : IFolderStreamingPhoneMediaSource
+    {
+        public string ProviderName => "FakeStreaming";
+        public int OpenReadCount { get; set; }
+
+        public Task<DeviceStatus> GetStatusAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new DeviceStatus(deviceId, "Fake iPhone", DeviceConnectionState.ConnectedReady, "Ready", true));
+
+        public async IAsyncEnumerable<DeviceMediaCandidate> EnumerateAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            await foreach (var batch in EnumerateByFolderAsync(null, null, cancellationToken))
+            {
+                foreach (var c in batch.Candidates) yield return c;
+            }
+        }
+
+        public async IAsyncEnumerable<DeviceFolderBatch> EnumerateByFolderAsync(
+            int? maxCandidates = null,
+            IProgress<string>? scanProgress = null,
+            [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            var groups = files.GroupBy(f => f.Folder).OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase).ToList();
+            var idx = 0;
+            foreach (var g in groups)
+            {
+                idx++;
+                if (onBeforeFolderYield is not null)
+                {
+                    await onBeforeFolderYield(g.Key);
+                }
+
+                var candidates = g.Select(f =>
+                {
+                    var info = new FileInfo(f.FilePath);
+                    var key = DeduplicationEvaluator.BuildStableWpdSourceKey(f.Folder, info.Name, info.Length, f.DeviceTimeUtc, info.Name);
+                    return new DeviceMediaCandidate(
+                        deviceId,
+                        new DeviceResourceId(f.FilePath),
+                        key,
+                        info.Name,
+                        f.Folder,
+                        FileRole.Photo,
+                        info.Length,
+                        f.DeviceTimeUtc,
+                        f.DeviceTimeUtc,
+                        null,
+                        false,
+                        null);
+                }).ToList();
+
+                yield return new DeviceFolderBatch(idx, groups.Count, files.Count, g.Key, candidates.Count, candidates);
+            }
+        }
+
+        public Task<Stream> OpenReadAsync(DeviceResourceId resourceId, CancellationToken cancellationToken = default)
+        {
+            OpenReadCount++;
+            Stream fs = new FileStream(resourceId.Value, FileMode.Open, FileAccess.Read, FileShare.Read);
+            return Task.FromResult(fs);
+        }
     }
 }

@@ -59,8 +59,23 @@ public sealed class CaptureTimeAndDedupTests
         var diffHash = DeduplicationEvaluator.Evaluate(candidate, "ccc333", Array.Empty<KnownSourceIndexEntry>(), knownFiles);
         Assert.False(diffHash.IsDuplicate);
 
-        // Matching hash + size MUST skip even if renamed
+        // Matching hash + size MUST skip even if renamed and return MatchedAssetFileId for self-healing SourceItems
         var sameHashRenamed = DeduplicationEvaluator.Evaluate(candidate, "aaa111", Array.Empty<KnownSourceIndexEntry>(), knownFiles);
         Assert.True(sameHashRenamed.IsDuplicate);
+        Assert.Equal(knownFiles[0].FileId, sameHashRenamed.MatchedAssetFileId);
+    }
+
+    [Fact]
+    public void BuildStableWpdSourceKey_IgnoresVolatilePersistentIdAndNormalizesCaseAndSlashes()
+    {
+        var ts = new DateTimeOffset(2025, 9, 30, 15, 55, 57, TimeSpan.Zero);
+        var key1 = DeduplicationEvaluator.BuildStableWpdSourceKey("Internal Storage\\202509__", "IMG_2849.HEIC", 1265732, ts, "{0000367D-VOLATILE-1}");
+        var key2 = DeduplicationEvaluator.BuildStableWpdSourceKey("internal storage/202509__", "img_2849.heic", 1265732, ts.ToOffset(TimeSpan.FromHours(8)), "{00000BB2-VOLATILE-2}");
+
+        Assert.Equal(key1, key2);
+        Assert.StartsWith("wpd:internal storage/202509__/img_2849.heic|1265732|", key1);
+
+        var fallback = DeduplicationEvaluator.BuildStableWpdSourceKey("202509__", "IMG_0000.HEIC", 0, null, "{FALLBACK-ID}");
+        Assert.Equal("{FALLBACK-ID}", fallback);
     }
 }

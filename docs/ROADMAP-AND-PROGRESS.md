@@ -10,7 +10,7 @@
 | P1 · 文件夹图库浏览 | 本地 SQLite 索引、时间轴、文件夹树、大图浏览与详情 | 已完成 | 原位只读扫描、游标分页（10 万项实测首屏 2ms） |
 | P2 · 本地预览与媒体解码 | 时间轴虚拟化、缩略图缓存、实况/视频同步播放 | 已完成（阶段 A 升级引擎） | 已修复 QuickTime `tkhd` 旋转、独立 `.MOV` 封面与 HDR 色调映射 |
 | **阶段 A · Avalonia UI 重构 + 核心依赖引擎管理** | 原地迁移至 Avalonia 11、风格 C（iOS 毛玻璃质感）+ 跟随系统主题、`libmpv`/`FFmpeg` 一键锁定安装与镜像管理 | **已完成并验收通过（61/61 单测 + P0-B 真机实测通过）** | 已完成 5 大视图、`libmpv` 一键安装、悬停实况、HDR 标识、基础信息栏、后台三缓冲 + `idle=yes` 暖实例秒切与 GitHub 同步 |
-| **P3 / 阶段 B · USB 原片全量备份与提速** | WPD 增量备份、二次去重验证、断线续传、WPD/AFC 性能评估 | **进行中（下一步重点，已完成真机「试备前 20 组」实测）** | 待测二次去重、全量枚举耗时、「边枚举边备份」优化与 AFC 加速评估 |
+| **P3 / 阶段 B · USB 原片全量备份与提速** | WPD 增量备份、二次去重验证、断线续传、暂停/继续与边枚举边备份提速 | **工程落地与局部真机 4 轮实测通过（待你执行全量 10,992 项真机备份签署 `P0-A`）** | 已落地 2s 总览流式按目录备份、稳定 `SourceKey` 自愈去重、暂停/继续与 `65/65` 单测 |
 | P4 / 阶段 C · 原片恢复到 iPhone「照片」 | ZIP64 恢复包 + macOS Xcode 构建签名 `AppleLive.Receiver.iOS` + 真机 PhotoKit 写入与回执核验 | 代码就绪（待 macOS 真机部署实测） | Windows 端导出与回执核验单测通过 |
 | P5 / 阶段 D · 发布准备 | 便携自包含打包、日志可复制诊断、依赖许可核对、发布检查表 | 待开始 | 目标做到免配置 `.NET 10` 运行时开箱即用 |
 
@@ -31,13 +31,18 @@
   - **一键安装稳定性修复**：优化 `CoreEngineManager` 默认加速镜像为 `gh-proxy.com`，实现 HTTP `Range` 断点续传、首包未响应自动快速切换备用节点，并将可信归档解压的 `SharpCompress` LZMA2/LZMA 字典上限提升至 256 MiB；实测 13 秒完成 `libmpv` 30.7 MB 下载、SHA-256 校验、`.7z` 解压与 `API 2.7` 试运行。
   - **播放画质与帧率优化**：修复 `"bgra"` Alpha 通道导致的叠加过曝、通过 `VideoRenderGeometry` 修复 QuickTime 旋转对齐与舞台遮挡、为 HDR 10-bit 视频自动挂载 `zscale + hable` 色调映射；将 `libmpv` 渲染全面迁至后台线程 + `MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME = 0` + 三缓冲无锁交换，并升级为 `idle=yes` 常驻暖实例复用（30 fps 实况帧间隔中位数 `33.3 ms`、4K 60 fps HDR 稳态 `59.8 fps` / `16.6 ms`、热切首帧 `1.6 ms`），用户本机实机验收通过（**`P0-B` 已签署**）。
   - **工程与版本基线**：Debug & Release 双配置构建 **0 警告 0 错误**、**`61/61` 单元测试全部通过**，已初始化本地 Git 仓库并同步至 `https://github.com/Whiteclooud/AppleLive.git`。
+- **2026-12-26 · 阶段 B（USB 边枚举边备份、稳定去重键自愈与暂停/继续）**
+  - **真机 iPhone 14 Pro WPD 画像实测**：确认真机共 **71 个目录 / 10,992 个对象**；纯 ID 树枚举仅需 **`1.95 s`**，但 Apple WPD 驱动单对象属性读取（含 `IPortableDevicePropertiesBulk`）稳定约 **`55 ms/项`**，本机无 `Apple Mobile Device Service / usbmuxd`。
+  - **定位并根治重连去重失效缺陷**：Apple WPD 合成的 `WPD_OBJECT_PERSISTENT_UNIQUE_ID` 为易失 PTP 会话句柄（重连会变化，曾导致旧库 40/40 无法快速跳过）；新增 `DeduplicationEvaluator.BuildStableWpdSourceKey`（规范化目录/文件名 + 字节大小 + 手机修改时间）并修复 `SourceItems` 记录设备原始时间，同时在 SHA-256 命中已有文件后自动自愈回写稳定 `SourceKey`。
+  - **流水线与交互升级**：实现 `IFolderStreamingPhoneMediaSource` 按目录边扫描边配对提交（无需等待全盘 10 分钟扫描完才备份第 1 张照片）、按目录落库检查点、`TasksViewModel` 异步暂停/继续按钮与实时速率/目录进度；自动化测试增至 Debug & Release **`65/65` 全部通过（0 警告 0 错误）**。
+  - **真机隔离 4 轮实测通过**：2 个完整目录（7 个真实原片）实测：R1 首次备份 `1055 ms`（`reads=7, ok=7`）→ R2 模拟重连 **`15 ms`（`reads=0, skip=7`）** → R3 清空 `SourceItems` 模拟旧库 SHA-256 去重并自愈 `638 ms`（`reads=7, ok=0, skip=7`）→ R4 自愈后重连 **`7 ms`（`reads=0, skip=7`）**，零 `.part` 残留。
 
-## 3. 下一步开发计划（阶段 B → 阶段 C → 阶段 D）
+## 3. 下一步开发计划（阶段 B 收尾 → 阶段 C → 阶段 D）
 
-### 阶段 B · USB 原片全量备份闭环与提速（当前推荐下一步 · 对应门禁 `P0-A`）
-1. **二次去重与断点续传真机实测**：再次连接 iPhone 14 Pro 验证已有备份组 100% 自动跳过，测试中途手动暂停/取消与 USB 拔线后的启动崩溃恢复及续传完整性。
-2. **iCloud 优化储存与特殊资产边界处理**：验证手机端仅保留云端占位（未下载原片）场景，确保界面明确提示不可读取原因且绝不写入错误完成状态。
-3. **全量万级素材枚举性能与传输链路评估**：实测当前 WPD 逐项枚举在更大规模相册下的真实耗时，优化为「边枚举边分批入队导出 / 增量游标」以缩短等待感知，并评估是否引入 Apple AFC / `libimobiledevice` 高速读取适配器作为 WPD 之外的可选加速后端。
+### 阶段 B 收尾 · 全量备份与异常边界签署（对应门禁 `P0-A`）
+1. **用户侧全量/大批量备份实测**：在界面点击「开始增量导入」，体验「目录总览秒出 → 边扫边备 → 随时暂停/继续/取消」，并确认之前 `E:\lan_14pro` 中已备份的 20 组会自动经 SHA-256 去重与自愈回写（无需重复写入磁盘）。
+2. **iCloud 优化储存与拔线续传核验**：确认 0 字节云端占位项被清晰拦截标记，以及中途拔线后重连继续备份的完整性。
+3. **可选高速后端评估（后续按需）**：若未来用户安装 Apple Devices / `libimobiledevice`，可在 `IFolderStreamingPhoneMediaSource` 下平滑挂载 AFC 适配器。
 
 ### 阶段 C · 原片恢复到 iPhone「照片」真机闭环（对应门禁 `P0-C`）
 1. **iOS 接收器真机构建与部署**：在 macOS + Xcode 环境编译签名 `src/AppleLive.Receiver.iOS` 并安装至 iPhone 14 Pro。

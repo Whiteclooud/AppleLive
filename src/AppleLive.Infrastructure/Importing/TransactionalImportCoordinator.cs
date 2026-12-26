@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using AppleLive.Core.Abstractions;
@@ -200,6 +201,8 @@ public sealed class TransactionalImportCoordinator : IImportCoordinator
         var itemMap = initialItems.ToDictionary(i => (i.GroupId, i.SourceKey));
         var completedCount = initialItems.Count(i => i.Status is JobItemStatus.SkippedDuplicate or JobItemStatus.Failed);
         var wasCancelled = false;
+        long totalBytesCopiedSoFar = 0;
+        var transferSw = Stopwatch.StartNew();
 
         try
         {
@@ -212,341 +215,33 @@ public sealed class TransactionalImportCoordinator : IImportCoordinator
 
                 cancellationToken.ThrowIfCancellationRequested();
 
-                // Pre-check FAT32 single file limit
-                if (vol.SingleFileLimitBytes is { } limit && group.Resources.Any(r => r.SizeBytes > limit))
-                {
-                    foreach (var res in group.Resources)
-                    {
-                        var failedItem = itemMap[(group.GroupId, res.SourceKey)] with
-                        {
-                            Status = JobItemStatus.Failed,
-                            FailureCategory = FailureCategory.FileSystemLimitExceeded,
-                            ErrorMessage = $"文件 {res.FileName} 超过 {vol.FileSystemFormat} 单文件 4 GiB 上限",
-                            UpdatedAtUtc = _clock.UtcNow
-                        };
-                        itemMap[(group.GroupId, res.SourceKey)] = failedItem;
-                        await _store.UpdateImportItemAsync(failedItem, cancellationToken).ConfigureAwait(false);
-                        completedCount++;
-                    }
-                    continue;
-                }
-
-                // Stage all resources for this group
-                var stagedResources = new List<(DeviceMediaCandidate Candidate, ImportItemRecord Item, string StagingAbsPath, string StagingRelPath, string Sha256, long Bytes)>();
-                var duplicateResources = new List<(DeviceMediaCandidate Candidate, ImportItemRecord Item, string Reason)>();
-                var failedResources = new List<(DeviceMediaCandidate Candidate, ImportItemRecord Item, FailureCategory Category, string Error)>();
-
-                foreach (var res in group.Resources)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-
-                    var currentItem = itemMap[(group.GroupId, res.SourceKey)] with
-                    {
-                        Status = JobItemStatus.InProgress,
-                        UpdatedAtUtc = _clock.UtcNow
-                    };
-                    itemMap[(group.GroupId, res.SourceKey)] = currentItem;
-
-                    var partFileName = $"{currentItem.Id:N}_{ImportTargetPathPlanner.SanitizeFileName(res.FileName)}.part";
-                    var partFullPath = Path.Combine(stagingJobDir, partFileName);
-                    var partRelPath = NormalizeRel(Path.GetRelativePath(library.RootPath, partFullPath));
-
-                    try
-                    {
-                        await using var sourceStream = await _phoneSource.OpenReadAsync(res.ResourceId, cancellationToken)
-                            .ConfigureAwait(false);
-
-                        long bytesCopied;
-                        string sha256;
-                        await using (var destStream = new FileStream(
-                            partFullPath,
-                            FileMode.CreateNew,
-                            FileAccess.Write,
-                            FileShare.None,
-                            StreamingHasher.DefaultBufferSize,
-                            useAsync: true))
-                        {
-                            (bytesCopied, sha256) = await StreamingHasher.CopyAndHashAsync(
-                                sourceStream,
-                                destStream,
-                                copied => progress?.Report(new ImportProgress(
-                                    job.Id,
-                                    initialItems.Count,
-                                    completedCount,
-                                    itemMap.Values.Count(v => v.Status == JobItemStatus.Succeeded),
-                                    itemMap.Values.Count(v => v.Status == JobItemStatus.SkippedDuplicate),
-                                    itemMap.Values.Count(v => v.Status == JobItemStatus.AwaitingPartner),
-                                    itemMap.Values.Count(v => v.Status == JobItemStatus.Failed),
-                                    res.FileName,
-                                    copied,
-                                    res.SizeBytes)),
-                                cancellationToken).ConfigureAwait(false);
-                        }
-
-                        if (bytesCopied <= 0 || (res.SizeBytes > 0 && bytesCopied != res.SizeBytes))
-                        {
-                            TryDeleteFile(partFullPath);
-                            var msg = bytesCopied <= 0
-                                ? "读取到 0 字节（手机可能已锁屏或断开连接）"
-                                : $"读取字节数与设备报告大小不一致（期望 {res.SizeBytes}，实际 {bytesCopied}）。若 iPhone「设置 → 照片 → 传输到 Mac 或 PC」设为「自动」，iOS 会在传输时实时转码导致大小变化且丢失原片，请改为「保留原片」后重新插拔手机重试。";
-                            failedResources.Add((res, currentItem, FailureCategory.ChecksumMismatch, msg));
-                            continue;
-                        }
-
-                        // Lazily backfill SHA-256 for any same-size local files lacking hash (e.g., scanned after folder move/fresh PC)
-                        for (var k = 0; k < knownFiles.Count; k++)
-                        {
-                            var kf = knownFiles[k];
-                            if (kf.SizeBytes != bytesCopied || !string.IsNullOrWhiteSpace(kf.ContentSha256))
-                            {
-                                continue;
-                            }
-
-                            var localAbs = Path.Combine(library.RootPath, kf.RelativePath);
-                            if (!File.Exists(localAbs))
-                            {
-                                continue;
-                            }
-
-                            var localInfo = new FileInfo(localAbs);
-                            if (localInfo.Length != bytesCopied)
-                            {
-                                continue;
-                            }
-
-                            var (_, localSha) = await StreamingHasher.ComputeSha256Async(localAbs, cancellationToken)
-                                .ConfigureAwait(false);
-                            knownFiles[k] = kf with { ContentSha256 = localSha };
-                            await _store.UpdateAssetFileSha256Async(library.Id, kf.FileId, localSha, cancellationToken)
-                                .ConfigureAwait(false);
-                        }
-
-                        // Authoritative SHA-256 deduplication check before committing
-                        var dedup = DeduplicationEvaluator.Evaluate(res with { SizeBytes = bytesCopied }, sha256, knownSources, knownFiles);
-                        if (dedup.IsDuplicate)
-                        {
-                            TryDeleteFile(partFullPath);
-                            duplicateResources.Add((res, currentItem, dedup.Reason));
-                            continue;
-                        }
-
-                        stagedResources.Add((res, currentItem, partFullPath, partRelPath, sha256, bytesCopied));
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        TryDeleteFile(partFullPath);
-                        throw;
-                    }
-                    catch (IOException ex)
-                    {
-                        TryDeleteFile(partFullPath);
-                        var category = IsDiskFull(ex) ? FailureCategory.InsufficientDiskSpace : FailureCategory.DeviceDisconnected;
-                        failedResources.Add((res, currentItem, category, ex.Message));
-                    }
-                    catch (Exception ex)
-                    {
-                        TryDeleteFile(partFullPath);
-                        failedResources.Add((res, currentItem, FailureCategory.Unknown, ex.Message));
-                    }
-                }
-
-                // Commit group atomically ONLY if all required resources in group succeeded (or all were duplicates)
-                if (failedResources.Count == 0 && duplicateResources.Count == group.Resources.Count)
-                {
-                    foreach (var (res, item, reason) in duplicateResources)
-                    {
-                        var skipped = item with
-                        {
-                            Status = JobItemStatus.SkippedDuplicate,
-                            ErrorMessage = reason,
-                            UpdatedAtUtc = _clock.UtcNow
-                        };
-                        itemMap[(group.GroupId, res.SourceKey)] = skipped;
-                        await _store.UpdateImportItemAsync(skipped, cancellationToken).ConfigureAwait(false);
-                        completedCount++;
-                    }
-                    continue;
-                }
-
-                var isCompleteGroup = failedResources.Count == 0 &&
-                                      duplicateResources.Count == 0 &&
-                                      stagedResources.Count == group.Resources.Count;
-
-                if (!isCompleteGroup)
-                {
-                    // Clean up partial staged files for incomplete Live Photo group so we never commit an incomplete pair!
-                    foreach (var staged in stagedResources)
-                    {
-                        TryDeleteFile(staged.StagingAbsPath);
-                        var partnerStatus = group.PlannedKind == AssetKind.LivePhoto
-                            ? JobItemStatus.AwaitingPartner
-                            : JobItemStatus.Failed;
-                        var updated = staged.Item with
-                        {
-                            Status = partnerStatus,
-                            FailureCategory = FailureCategory.DeviceDisconnected,
-                            ErrorMessage = "同组配对资源未完整复制，已取消提交以避免产生残缺实况，请重试",
-                            UpdatedAtUtc = _clock.UtcNow
-                        };
-                        itemMap[(group.GroupId, staged.Candidate.SourceKey)] = updated;
-                        await _store.UpdateImportItemAsync(updated, cancellationToken).ConfigureAwait(false);
-                        completedCount++;
-                    }
-
-                    foreach (var (res, item, reason) in duplicateResources)
-                    {
-                        var skipped = item with
-                        {
-                            Status = JobItemStatus.SkippedDuplicate,
-                            ErrorMessage = reason,
-                            UpdatedAtUtc = _clock.UtcNow
-                        };
-                        itemMap[(group.GroupId, res.SourceKey)] = skipped;
-                        await _store.UpdateImportItemAsync(skipped, cancellationToken).ConfigureAwait(false);
-                        completedCount++;
-                    }
-
-                    foreach (var (res, item, cat, err) in failedResources)
-                    {
-                        var failed = item with
-                        {
-                            Status = JobItemStatus.Failed,
-                            FailureCategory = cat,
-                            ErrorMessage = err,
-                            UpdatedAtUtc = _clock.UtcNow
-                        };
-                        itemMap[(group.GroupId, res.SourceKey)] = failed;
-                        await _store.UpdateImportItemAsync(failed, cancellationToken).ConfigureAwait(false);
-                        completedCount++;
-                    }
-
-                    continue;
-                }
-
-                // Complete group: inspect staged metadata, write GroupCommitJournal, move to target, commit SQLite
-                var committedAssetId = AssetId.New();
-                var groupMetaList = new List<(
-                    DeviceMediaCandidate Candidate,
-                    ImportItemRecord Item,
-                    string StagingAbsPath,
-                    string StagingRelPath,
-                    string Sha256,
-                    long Bytes,
-                    SniffedMediaInfo Sniffed,
-                    MediaMetadata Metadata)>();
-
-                foreach (var staged in stagedResources)
-                {
-                    var header = ReadHeader(staged.StagingAbsPath);
-                    var sniffed = MediaTypeSniffer.Sniff(staged.Candidate.FileName, header);
-                    var meta = await _metadataReader.ReadMetadataAsync(staged.StagingAbsPath, sniffed, cancellationToken)
-                        .ConfigureAwait(false);
-                    groupMetaList.Add((staged.Candidate, staged.Item, staged.StagingAbsPath, staged.StagingRelPath,
-                        staged.Sha256, staged.Bytes, sniffed, meta));
-                }
-
-                var primaryEntry = groupMetaList.FirstOrDefault(e => e.Candidate.Role == FileRole.Photo);
-                if (primaryEntry.Candidate is null)
-                {
-                    primaryEntry = groupMetaList[0];
-                }
-
-                var resolvedTime = CaptureTimeResolver.Resolve(
-                    primaryEntry.Metadata.CaptureTimeSource == CaptureTimeSource.ExifDateTimeOriginal ? primaryEntry.Metadata.CaptureTimeUtc : null,
-                    primaryEntry.Metadata.CaptureTimeSource == CaptureTimeSource.QuickTimeCreationDate ? primaryEntry.Metadata.CaptureTimeUtc : null,
-                    primaryEntry.Candidate.CaptureTimeUtc ?? primaryEntry.Candidate.ModifiedUtc ?? _clock.UtcNow,
-                    primaryEntry.Metadata.CaptureOffsetMinutes);
-
-                var targetRelDir = ImportTargetPathPlanner.PlanRelativeDirectory(resolvedTime.CaptureSortTimeUtc, committedAssetId);
-                var plannedInGroup = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var journalEntries = new List<GroupCommitFileEntry>();
-
-                foreach (var entry in groupMetaList)
-                {
-                    var targetRel = ImportTargetPathPlanner.PlanNonOverwritingRelativePath(
-                        targetRelDir,
-                        entry.Candidate.FileName,
-                        rel =>
-                        {
-                            var normalized = NormalizeRel(rel);
-                            if (plannedInGroup.Contains(normalized)) return true;
-                            var abs = Path.Combine(library.RootPath, normalized);
-                            return File.Exists(abs);
-                        });
-
-                    var normalizedTargetRel = NormalizeRel(targetRel);
-                    plannedInGroup.Add(normalizedTargetRel);
-
-                    journalEntries.Add(new GroupCommitFileEntry(
-                        entry.Item.Id,
-                        entry.Candidate.SourceKey,
-                        entry.Candidate.Role,
-                        entry.Candidate.FileName,
-                        entry.StagingRelPath,
-                        normalizedTargetRel,
-                        entry.Bytes,
-                        entry.Sha256,
-                        resolvedTime.CaptureSortTimeUtc,
-                        resolvedTime.CaptureOffsetMinutes,
-                        resolvedTime.Source,
-                        entry.Metadata.AppleContentIdentifier ?? entry.Candidate.AppleContentIdentifier,
-                        entry.Metadata.Width,
-                        entry.Metadata.Height,
-                        entry.Metadata.DurationSeconds));
-                }
-
-                var journal = new GroupCommitJournal(
-                    group.GroupId,
+                var outcome = await ProcessSingleGroupAsync(
+                    library,
                     job.Id,
-                    library.Id,
-                    group.PlannedKind,
-                    _clock.UtcNow,
-                    journalEntries,
-                    FilesMovedToTarget: false,
-                    DatabaseCommitted: false);
-
-                var journalPath = Path.Combine(txDir, $"{group.GroupId:N}.json");
-                await AtomicJsonSettingsStore.WriteJsonAtomicallyAsync(journalPath, journal, cancellationToken)
-                    .ConfigureAwait(false);
-
-                // Move staged files to final paths on same volume (never overwrite)
-                foreach (var je in journalEntries)
-                {
-                    var srcAbs = Path.Combine(library.RootPath, je.StagingRelativePath);
-                    var dstAbs = Path.Combine(library.RootPath, je.TargetRelativePath);
-                    Directory.CreateDirectory(Path.GetDirectoryName(dstAbs)!);
-                    File.Move(srcAbs, dstAbs, overwrite: false);
-                }
-
-                journal = journal with { FilesMovedToTarget = true };
-                await AtomicJsonSettingsStore.WriteJsonAtomicallyAsync(journalPath, journal, cancellationToken)
-                    .ConfigureAwait(false);
-
-                await CommitJournalToStoreAsync(library, job.DeviceId, journal, committedAssetId, itemMap, cancellationToken)
-                    .ConfigureAwait(false);
-
-                // Update local dedup caches for remainder of this batch
-                foreach (var je in journalEntries)
-                {
-                    knownFiles.Add(new KnownLibraryFileEntry(
-                        AssetFileId.New(), committedAssetId, je.TargetRelativePath, je.FileName, je.SizeBytes, je.Sha256));
-                    knownSources.Add(new KnownSourceIndexEntry(je.SourceKey, je.SizeBytes, je.Sha256, committedAssetId));
-                    completedCount++;
-                }
-
-                TryDeleteFile(journalPath);
-
-                progress?.Report(new ImportProgress(
-                    job.Id,
-                    initialItems.Count,
+                    request.Plan.DeviceId,
+                    vol,
+                    stagingJobDir,
+                    txDir,
+                    group,
+                    itemMap,
+                    knownSources,
+                    knownFiles,
+                    () => initialItems.Count,
                     completedCount,
-                    itemMap.Values.Count(v => v.Status == JobItemStatus.Succeeded),
-                    itemMap.Values.Count(v => v.Status == JobItemStatus.SkippedDuplicate),
-                    itemMap.Values.Count(v => v.Status == JobItemStatus.AwaitingPartner),
-                    itemMap.Values.Count(v => v.Status == JobItemStatus.Failed),
-                    primaryEntry.Candidate.FileName,
-                    primaryEntry.Bytes,
-                    primaryEntry.Bytes));
+                    totalBytesCopiedSoFar,
+                    transferSw,
+                    phaseDescription: null,
+                    currentFolderIndex: 0,
+                    totalFolders: 0,
+                    currentFolderName: null,
+                    scannedObjects: 0,
+                    totalDeviceObjects: 0,
+                    waitIfPausedAsync: null,
+                    progress,
+                    cancellationToken).ConfigureAwait(false);
+
+                completedCount = outcome.CompletedCount;
+                totalBytesCopiedSoFar = outcome.TotalBytesCopiedSoFar;
             }
         }
         catch (OperationCanceledException)
@@ -585,6 +280,820 @@ public sealed class TransactionalImportCoordinator : IImportCoordinator
 
         await _store.CompleteImportJobAsync(finalJob, CancellationToken.None).ConfigureAwait(false);
         return finalJob;
+    }
+
+    public async Task<ImportJobRecord> RunStreamingImportAsync(
+        LibraryRecord library,
+        bool userConfirmedTargetDirectory,
+        int? maxCandidates = null,
+        Func<CancellationToken, Task>? waitIfPausedAsync = null,
+        IProgress<ImportProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (!userConfirmedTargetDirectory)
+        {
+            throw new InvalidOperationException("导入前必须由用户明确确认目标图库目录。");
+        }
+
+        var status = await _phoneSource.GetStatusAsync(cancellationToken).ConfigureAwait(false);
+        if (!status.CanEnumerateMedia || status.DeviceId is null)
+        {
+            throw new InvalidOperationException(status.Message);
+        }
+
+        var vol = await _volumeMonitor.InspectAsync(library, cancellationToken).ConfigureAwait(false);
+        if (vol.OnlineState == LibraryOnlineState.Offline)
+        {
+            throw new IOException($"目标图库目录离线或不可访问：{library.RootPath}");
+        }
+
+        if (!vol.IsWritable)
+        {
+            throw new UnauthorizedAccessException($"目标图库目录为只读状态，无法写入：{library.RootPath}");
+        }
+
+        // Only now (with user confirmation) initialize .local-photo-library & iPhone 原片
+        var markerUuid = await _volumeMonitor.EnsureVolumeMarkerAsync(
+            library.RootPath, library.VolumeMarkerUuid, cancellationToken).ConfigureAwait(false);
+        if (library.VolumeMarkerUuid != markerUuid)
+        {
+            library = await _store.RegisterOrOpenLibraryAsync(library.RootPath, markerUuid, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        var jobId = ImportJobId.New();
+        var deviceId = status.DeviceId.Value;
+        var deviceName = status.FriendlyName ?? "iPhone";
+        var metaRoot = Path.Combine(library.RootPath, ImportTargetPathPlanner.ManagedMetadataFolder);
+        var stagingJobDir = Path.Combine(metaRoot, "staging", jobId.ToString());
+        var txDir = Path.Combine(metaRoot, "transactions");
+        var originalsRoot = Path.Combine(library.RootPath, ImportTargetPathPlanner.ManagedOriginalsRootFolder);
+        Directory.CreateDirectory(stagingJobDir);
+        Directory.CreateDirectory(txDir);
+        Directory.CreateDirectory(originalsRoot);
+
+        var knownFiles = (await _store.GetKnownFilesAsync(library.Id, cancellationToken).ConfigureAwait(false)).ToList();
+        var knownSources = (await _store.GetKnownSourcesAsync(library.Id, deviceId, cancellationToken).ConfigureAwait(false)).ToList();
+
+        var job = new ImportJobRecord(
+            jobId,
+            library.Id,
+            deviceId,
+            deviceName,
+            _clock.UtcNow,
+            null,
+            false,
+            0,
+            0,
+            0,
+            0,
+            0);
+        await _store.RecordImportJobStartAsync(job, Array.Empty<ImportItemRecord>(), cancellationToken).ConfigureAwait(false);
+
+        var itemMap = new Dictionary<(Guid, string), ImportItemRecord>();
+        var totalDiscoveredItems = 0;
+        var completedCount = 0;
+        var scannedObjects = 0;
+        var totalFolders = 0;
+        var totalDeviceObjects = 0;
+        var currentFolderIdx = 0;
+        string? currentFolderName = null;
+        long totalBytesCopiedSoFar = 0;
+        var wasCancelled = false;
+        var transferSw = Stopwatch.StartNew();
+
+        var scanProgress = new Progress<string>(msg =>
+        {
+            progress?.Report(new ImportProgress(
+                jobId,
+                totalDiscoveredItems,
+                completedCount,
+                itemMap.Values.Count(v => v.Status == JobItemStatus.Succeeded),
+                itemMap.Values.Count(v => v.Status == JobItemStatus.SkippedDuplicate),
+                itemMap.Values.Count(v => v.Status == JobItemStatus.AwaitingPartner),
+                itemMap.Values.Count(v => v.Status == JobItemStatus.Failed),
+                CurrentFileName: null,
+                CurrentFileBytesCopied: 0,
+                CurrentFileTotalBytes: 0,
+                PhaseDescription: msg,
+                CurrentFolderIndex: currentFolderIdx,
+                TotalFolders: totalFolders,
+                CurrentFolderName: currentFolderName,
+                ScannedObjects: scannedObjects,
+                TotalDeviceObjects: totalDeviceObjects,
+                TotalBytesCopiedSoFar: totalBytesCopiedSoFar,
+                BytesPerSecond: ComputeBytesPerSecond(totalBytesCopiedSoFar, transferSw)));
+        });
+
+        async Task ProcessFolderBatchAsync(DeviceFolderBatch batch)
+        {
+            currentFolderIdx = batch.FolderIndex;
+            totalFolders = batch.TotalFolders;
+            totalDeviceObjects = batch.TotalDeviceObjects;
+            currentFolderName = batch.FolderPath;
+            scannedObjects += batch.RawObjectCount;
+
+            if (batch.Candidates.Count == 0)
+            {
+                progress?.Report(new ImportProgress(
+                    jobId,
+                    totalDiscoveredItems,
+                    completedCount,
+                    itemMap.Values.Count(v => v.Status == JobItemStatus.Succeeded),
+                    itemMap.Values.Count(v => v.Status == JobItemStatus.SkippedDuplicate),
+                    itemMap.Values.Count(v => v.Status == JobItemStatus.AwaitingPartner),
+                    itemMap.Values.Count(v => v.Status == JobItemStatus.Failed),
+                    CurrentFileName: null,
+                    CurrentFileBytesCopied: 0,
+                    CurrentFileTotalBytes: 0,
+                    PhaseDescription: $"目录 {currentFolderIdx}/{totalFolders} ({currentFolderName}) 无新增媒体",
+                    CurrentFolderIndex: currentFolderIdx,
+                    TotalFolders: totalFolders,
+                    CurrentFolderName: currentFolderName,
+                    ScannedObjects: scannedObjects,
+                    TotalDeviceObjects: totalDeviceObjects,
+                    TotalBytesCopiedSoFar: totalBytesCopiedSoFar,
+                    BytesPerSecond: ComputeBytesPerSecond(totalBytesCopiedSoFar, transferSw)));
+                return;
+            }
+
+            var planGroups = GroupAndEvaluateCandidates(batch.Candidates, knownSources, knownFiles);
+            var batchItems = new List<ImportItemRecord>();
+            foreach (var group in planGroups)
+            {
+                foreach (var res in group.Resources)
+                {
+                    var st = group.IsSkippedDuplicate
+                        ? JobItemStatus.SkippedDuplicate
+                        : group.IsBlocked
+                            ? JobItemStatus.Failed
+                            : JobItemStatus.Pending;
+
+                    var cat = group.IsBlocked
+                        ? (res.IsCloudOnlyOrUnreadable ? FailureCategory.CloudOnlyNotDownloaded : FailureCategory.Unknown)
+                        : FailureCategory.None;
+
+                    var itemRec = new ImportItemRecord(
+                        Guid.NewGuid(),
+                        jobId,
+                        group.GroupId,
+                        res.SourceKey,
+                        res.FileName,
+                        res.Role,
+                        st,
+                        cat,
+                        null,
+                        null,
+                        res.SizeBytes,
+                        0,
+                        null,
+                        null,
+                        group.IsSkippedDuplicate ? group.SkipReason : group.BlockReason,
+                        _clock.UtcNow);
+                    itemMap[(group.GroupId, res.SourceKey)] = itemRec;
+                    batchItems.Add(itemRec);
+                    totalDiscoveredItems++;
+                    if (st is JobItemStatus.SkippedDuplicate or JobItemStatus.Failed)
+                    {
+                        completedCount++;
+                    }
+                }
+            }
+
+            await _store.UpsertImportItemsAsync(library.Id, batchItems, cancellationToken).ConfigureAwait(false);
+
+            foreach (var group in planGroups)
+            {
+                if (group.IsSkippedDuplicate || group.IsBlocked)
+                {
+                    continue;
+                }
+
+                if (waitIfPausedAsync is not null)
+                {
+                    await waitIfPausedAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var outcome = await ProcessSingleGroupAsync(
+                    library,
+                    jobId,
+                    deviceId,
+                    vol,
+                    stagingJobDir,
+                    txDir,
+                    group,
+                    itemMap,
+                    knownSources,
+                    knownFiles,
+                    () => totalDiscoveredItems,
+                    completedCount,
+                    totalBytesCopiedSoFar,
+                    transferSw,
+                    phaseDescription: null,
+                    currentFolderIndex: currentFolderIdx,
+                    totalFolders: totalFolders,
+                    currentFolderName: currentFolderName,
+                    scannedObjects: scannedObjects,
+                    totalDeviceObjects: totalDeviceObjects,
+                    waitIfPausedAsync: waitIfPausedAsync,
+                    progress,
+                    cancellationToken).ConfigureAwait(false);
+
+                completedCount = outcome.CompletedCount;
+                totalBytesCopiedSoFar = outcome.TotalBytesCopiedSoFar;
+            }
+
+            // Checkpoint job summary after every folder so partial progress persists across disconnects/cancellations
+            var checkpointJob = job with
+            {
+                TotalItems = totalDiscoveredItems,
+                SucceededItems = itemMap.Values.Count(v => v.Status == JobItemStatus.Succeeded),
+                SkippedDuplicateItems = itemMap.Values.Count(v => v.Status == JobItemStatus.SkippedDuplicate),
+                AwaitingPartnerItems = itemMap.Values.Count(v => v.Status == JobItemStatus.AwaitingPartner),
+                FailedItems = itemMap.Values.Count(v => v.Status == JobItemStatus.Failed)
+            };
+            await _store.CompleteImportJobAsync(checkpointJob, cancellationToken).ConfigureAwait(false);
+
+            progress?.Report(new ImportProgress(
+                jobId,
+                totalDiscoveredItems,
+                completedCount,
+                checkpointJob.SucceededItems,
+                checkpointJob.SkippedDuplicateItems,
+                checkpointJob.AwaitingPartnerItems,
+                checkpointJob.FailedItems,
+                CurrentFileName: null,
+                CurrentFileBytesCopied: 0,
+                CurrentFileTotalBytes: 0,
+                PhaseDescription: $"已完成目录 {currentFolderIdx}/{totalFolders} ({currentFolderName})",
+                CurrentFolderIndex: currentFolderIdx,
+                TotalFolders: totalFolders,
+                CurrentFolderName: currentFolderName,
+                ScannedObjects: scannedObjects,
+                TotalDeviceObjects: totalDeviceObjects,
+                TotalBytesCopiedSoFar: totalBytesCopiedSoFar,
+                BytesPerSecond: ComputeBytesPerSecond(totalBytesCopiedSoFar, transferSw)));
+        }
+
+        try
+        {
+            if (_phoneSource is IFolderStreamingPhoneMediaSource streamingSource)
+            {
+                await foreach (var batch in streamingSource
+                    .EnumerateByFolderAsync(maxCandidates, scanProgress, cancellationToken)
+                    .ConfigureAwait(false))
+                {
+                    if (waitIfPausedAsync is not null)
+                    {
+                        await waitIfPausedAsync(cancellationToken).ConfigureAwait(false);
+                    }
+
+                    await ProcessFolderBatchAsync(batch).ConfigureAwait(false);
+                }
+            }
+            else
+            {
+                // Fallback for non-streaming providers (e.g., SimulatedPhoneMediaSource or test doubles)
+                var currentFolder = new List<DeviceMediaCandidate>();
+                string? activeFolderHint = null;
+                var emitted = 0;
+                var folderCounter = 0;
+
+                await foreach (var item in _phoneSource.EnumerateAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    if (maxCandidates is { } limit && emitted >= limit)
+                    {
+                        var prevStem = currentFolder.Count > 0 ? Path.GetFileNameWithoutExtension(currentFolder[^1].FileName) : null;
+                        var curStem = Path.GetFileNameWithoutExtension(item.FileName);
+                        if (prevStem is null || !string.Equals(prevStem, curStem, StringComparison.OrdinalIgnoreCase))
+                        {
+                            break;
+                        }
+                    }
+
+                    if (activeFolderHint is not null &&
+                        !string.Equals(activeFolderHint, item.FolderHint, StringComparison.OrdinalIgnoreCase) &&
+                        currentFolder.Count > 0)
+                    {
+                        folderCounter++;
+                        await ProcessFolderBatchAsync(new DeviceFolderBatch(
+                            folderCounter,
+                            0,
+                            0,
+                            activeFolderHint,
+                            currentFolder.Count,
+                            currentFolder.ToList())).ConfigureAwait(false);
+                        currentFolder.Clear();
+                    }
+
+                    activeFolderHint = item.FolderHint;
+                    currentFolder.Add(item);
+                    emitted++;
+                }
+
+                if (currentFolder.Count > 0)
+                {
+                    folderCounter++;
+                    await ProcessFolderBatchAsync(new DeviceFolderBatch(
+                        folderCounter,
+                        folderCounter,
+                        emitted,
+                        activeFolderHint ?? string.Empty,
+                        currentFolder.Count,
+                        currentFolder)).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            wasCancelled = true;
+            foreach (var kvp in itemMap.ToList())
+            {
+                if (kvp.Value.Status is JobItemStatus.Pending or JobItemStatus.InProgress)
+                {
+                    var cancelledItem = kvp.Value with
+                    {
+                        Status = JobItemStatus.Cancelled,
+                        FailureCategory = FailureCategory.Cancelled,
+                        ErrorMessage = "任务已取消",
+                        UpdatedAtUtc = _clock.UtcNow
+                    };
+                    itemMap[kvp.Key] = cancelledItem;
+                    await _store.UpdateImportItemAsync(cancelledItem, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            TryDeleteEmptyDirectory(stagingJobDir);
+        }
+
+        var finalJob = job with
+        {
+            CompletedAtUtc = _clock.UtcNow,
+            IsCancelled = wasCancelled,
+            TotalItems = totalDiscoveredItems,
+            SucceededItems = itemMap.Values.Count(v => v.Status == JobItemStatus.Succeeded),
+            SkippedDuplicateItems = itemMap.Values.Count(v => v.Status == JobItemStatus.SkippedDuplicate),
+            AwaitingPartnerItems = itemMap.Values.Count(v => v.Status == JobItemStatus.AwaitingPartner),
+            FailedItems = itemMap.Values.Count(v => v.Status == JobItemStatus.Failed)
+        };
+
+        await _store.CompleteImportJobAsync(finalJob, CancellationToken.None).ConfigureAwait(false);
+        return finalJob;
+    }
+
+    private async Task<(int CompletedCount, long TotalBytesCopiedSoFar)> ProcessSingleGroupAsync(
+        LibraryRecord library,
+        ImportJobId jobId,
+        DeviceId deviceId,
+        VolumeStatusInfo vol,
+        string stagingJobDir,
+        string txDir,
+        ImportPlanItem group,
+        Dictionary<(Guid, string), ImportItemRecord> itemMap,
+        List<KnownSourceIndexEntry> knownSources,
+        List<KnownLibraryFileEntry> knownFiles,
+        Func<int> getTotalItems,
+        int completedCount,
+        long totalBytesCopiedSoFar,
+        Stopwatch transferSw,
+        string? phaseDescription,
+        int currentFolderIndex,
+        int totalFolders,
+        string? currentFolderName,
+        int scannedObjects,
+        int totalDeviceObjects,
+        Func<CancellationToken, Task>? waitIfPausedAsync,
+        IProgress<ImportProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        // Pre-check FAT32 single file limit
+        if (vol.SingleFileLimitBytes is { } limit && group.Resources.Any(r => r.SizeBytes > limit))
+        {
+            foreach (var res in group.Resources)
+            {
+                var failedItem = itemMap[(group.GroupId, res.SourceKey)] with
+                {
+                    Status = JobItemStatus.Failed,
+                    FailureCategory = FailureCategory.FileSystemLimitExceeded,
+                    ErrorMessage = $"文件 {res.FileName} 超过 {vol.FileSystemFormat} 单文件 4 GiB 上限",
+                    UpdatedAtUtc = _clock.UtcNow
+                };
+                itemMap[(group.GroupId, res.SourceKey)] = failedItem;
+                await _store.UpdateImportItemAsync(failedItem, cancellationToken).ConfigureAwait(false);
+                completedCount++;
+            }
+            return (completedCount, totalBytesCopiedSoFar);
+        }
+
+        // Pre-check available disk space before staging this group
+        var groupBytes = group.Resources.Sum(r => Math.Max(0, r.SizeBytes));
+        if (vol.AvailableFreeBytes is { } freeBytes &&
+            freeBytes < totalBytesCopiedSoFar + groupBytes + (16L * 1024 * 1024))
+        {
+            var latestVol = await _volumeMonitor.InspectAsync(library, cancellationToken).ConfigureAwait(false);
+            if (latestVol.AvailableFreeBytes is { } latestFree &&
+                latestFree < groupBytes + (16L * 1024 * 1024))
+            {
+                foreach (var res in group.Resources)
+                {
+                    var failedItem = itemMap[(group.GroupId, res.SourceKey)] with
+                    {
+                        Status = JobItemStatus.Failed,
+                        FailureCategory = FailureCategory.InsufficientDiskSpace,
+                        ErrorMessage = $"目标磁盘可用空间不足（需要至少 {groupBytes / (1024.0 * 1024.0):F1} MB，剩余 {latestFree / (1024.0 * 1024.0):F1} MB）",
+                        UpdatedAtUtc = _clock.UtcNow
+                    };
+                    itemMap[(group.GroupId, res.SourceKey)] = failedItem;
+                    await _store.UpdateImportItemAsync(failedItem, cancellationToken).ConfigureAwait(false);
+                    completedCount++;
+                }
+                return (completedCount, totalBytesCopiedSoFar);
+            }
+        }
+
+        // Stage all resources for this group
+        var stagedResources = new List<(DeviceMediaCandidate Candidate, ImportItemRecord Item, string StagingAbsPath, string StagingRelPath, string Sha256, long Bytes)>();
+        var duplicateResources = new List<(DeviceMediaCandidate Candidate, ImportItemRecord Item, string Reason, AssetId? MatchedAssetId, AssetFileId? MatchedAssetFileId)>();
+        var failedResources = new List<(DeviceMediaCandidate Candidate, ImportItemRecord Item, FailureCategory Category, string Error)>();
+
+        foreach (var res in group.Resources)
+        {
+            if (waitIfPausedAsync is not null)
+            {
+                await waitIfPausedAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var currentItem = itemMap[(group.GroupId, res.SourceKey)] with
+            {
+                Status = JobItemStatus.InProgress,
+                UpdatedAtUtc = _clock.UtcNow
+            };
+            itemMap[(group.GroupId, res.SourceKey)] = currentItem;
+
+            var partFileName = $"{currentItem.Id:N}_{ImportTargetPathPlanner.SanitizeFileName(res.FileName)}.part";
+            var partFullPath = Path.Combine(stagingJobDir, partFileName);
+            var partRelPath = NormalizeRel(Path.GetRelativePath(library.RootPath, partFullPath));
+
+            try
+            {
+                await using var sourceStream = await _phoneSource.OpenReadAsync(res.ResourceId, cancellationToken)
+                    .ConfigureAwait(false);
+
+                long bytesCopied;
+                string sha256;
+                long lastReportedBytes = 0;
+                await using (var destStream = new FileStream(
+                    partFullPath,
+                    FileMode.CreateNew,
+                    FileAccess.Write,
+                    FileShare.None,
+                    StreamingHasher.DefaultBufferSize,
+                    useAsync: true))
+                {
+                    (bytesCopied, sha256) = await StreamingHasher.CopyAndHashAsync(
+                        sourceStream,
+                        destStream,
+                        copied =>
+                        {
+                            var delta = copied - lastReportedBytes;
+                            if (delta > 0)
+                            {
+                                totalBytesCopiedSoFar += delta;
+                                lastReportedBytes = copied;
+                            }
+
+                            if (waitIfPausedAsync is not null)
+                            {
+                                waitIfPausedAsync(cancellationToken).GetAwaiter().GetResult();
+                            }
+
+                            progress?.Report(new ImportProgress(
+                                jobId,
+                                getTotalItems(),
+                                completedCount,
+                                itemMap.Values.Count(v => v.Status == JobItemStatus.Succeeded),
+                                itemMap.Values.Count(v => v.Status == JobItemStatus.SkippedDuplicate),
+                                itemMap.Values.Count(v => v.Status == JobItemStatus.AwaitingPartner),
+                                itemMap.Values.Count(v => v.Status == JobItemStatus.Failed),
+                                res.FileName,
+                                copied,
+                                res.SizeBytes,
+                                PhaseDescription: phaseDescription,
+                                CurrentFolderIndex: currentFolderIndex,
+                                TotalFolders: totalFolders,
+                                CurrentFolderName: currentFolderName,
+                                ScannedObjects: scannedObjects,
+                                TotalDeviceObjects: totalDeviceObjects,
+                                TotalBytesCopiedSoFar: totalBytesCopiedSoFar,
+                                BytesPerSecond: ComputeBytesPerSecond(totalBytesCopiedSoFar, transferSw)));
+                        },
+                        cancellationToken).ConfigureAwait(false);
+                }
+
+                if (bytesCopied <= 0 || (res.SizeBytes > 0 && bytesCopied != res.SizeBytes))
+                {
+                    TryDeleteFile(partFullPath);
+                    var msg = bytesCopied <= 0
+                        ? "读取到 0 字节（手机可能已锁屏或断开连接）"
+                        : $"读取字节数与设备报告大小不一致（期望 {res.SizeBytes}，实际 {bytesCopied}）。若 iPhone「设置 → 照片 → 传输到 Mac 或 PC」设为「自动」，iOS 会在传输时实时转码导致大小变化且丢失原片，请改为「保留原片」后重新插拔手机重试。";
+                    failedResources.Add((res, currentItem, FailureCategory.ChecksumMismatch, msg));
+                    continue;
+                }
+
+                // Lazily backfill SHA-256 for any same-size local files lacking hash (e.g., scanned after folder move/fresh PC)
+                for (var k = 0; k < knownFiles.Count; k++)
+                {
+                    var kf = knownFiles[k];
+                    if (kf.SizeBytes != bytesCopied || !string.IsNullOrWhiteSpace(kf.ContentSha256))
+                    {
+                        continue;
+                    }
+
+                    var localAbs = Path.Combine(library.RootPath, kf.RelativePath);
+                    if (!File.Exists(localAbs))
+                    {
+                        continue;
+                    }
+
+                    var localInfo = new FileInfo(localAbs);
+                    if (localInfo.Length != bytesCopied)
+                    {
+                        continue;
+                    }
+
+                    var (_, localSha) = await StreamingHasher.ComputeSha256Async(localAbs, cancellationToken)
+                        .ConfigureAwait(false);
+                    knownFiles[k] = kf with { ContentSha256 = localSha };
+                    await _store.UpdateAssetFileSha256Async(library.Id, kf.FileId, localSha, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                // Authoritative SHA-256 deduplication check before committing
+                var dedup = DeduplicationEvaluator.Evaluate(res with { SizeBytes = bytesCopied }, sha256, knownSources, knownFiles);
+                if (dedup.IsDuplicate)
+                {
+                    TryDeleteFile(partFullPath);
+                    // Self-heal stable source link so future reconnects skip at 0 bytes without re-reading over USB
+                    if (dedup.MatchedAssetFileId is { } matchedFileId && dedup.MatchedAssetId is { } matchedAssetId)
+                    {
+                        var deviceMod = res.ModifiedUtc ?? res.CaptureTimeUtc;
+                        await _store.RecordVerifiedSourceLinkAsync(
+                            library.Id,
+                            deviceId,
+                            res.SourceKey,
+                            matchedFileId,
+                            matchedAssetId,
+                            res.FileName,
+                            bytesCopied,
+                            deviceMod,
+                            cancellationToken).ConfigureAwait(false);
+                        knownSources.Add(new KnownSourceIndexEntry(res.SourceKey, bytesCopied, sha256, matchedAssetId));
+                    }
+
+                    duplicateResources.Add((res, currentItem, dedup.Reason, dedup.MatchedAssetId, dedup.MatchedAssetFileId));
+                    continue;
+                }
+
+                stagedResources.Add((res, currentItem, partFullPath, partRelPath, sha256, bytesCopied));
+            }
+            catch (OperationCanceledException)
+            {
+                TryDeleteFile(partFullPath);
+                throw;
+            }
+            catch (IOException ex)
+            {
+                TryDeleteFile(partFullPath);
+                var category = IsDiskFull(ex) ? FailureCategory.InsufficientDiskSpace : FailureCategory.DeviceDisconnected;
+                failedResources.Add((res, currentItem, category, ex.Message));
+            }
+            catch (Exception ex)
+            {
+                TryDeleteFile(partFullPath);
+                failedResources.Add((res, currentItem, FailureCategory.Unknown, ex.Message));
+            }
+        }
+
+        // Commit group atomically ONLY if all required resources in group succeeded (or all were duplicates)
+        if (failedResources.Count == 0 && duplicateResources.Count == group.Resources.Count)
+        {
+            foreach (var (res, item, reason, _, _) in duplicateResources)
+            {
+                var skipped = item with
+                {
+                    Status = JobItemStatus.SkippedDuplicate,
+                    ErrorMessage = reason,
+                    UpdatedAtUtc = _clock.UtcNow
+                };
+                itemMap[(group.GroupId, res.SourceKey)] = skipped;
+                await _store.UpdateImportItemAsync(skipped, cancellationToken).ConfigureAwait(false);
+                completedCount++;
+            }
+            return (completedCount, totalBytesCopiedSoFar);
+        }
+
+        var isCompleteGroup = failedResources.Count == 0 &&
+                              duplicateResources.Count == 0 &&
+                              stagedResources.Count == group.Resources.Count;
+
+        if (!isCompleteGroup)
+        {
+            // Clean up partial staged files for incomplete Live Photo group so we never commit an incomplete pair!
+            foreach (var staged in stagedResources)
+            {
+                TryDeleteFile(staged.StagingAbsPath);
+                var partnerStatus = group.PlannedKind == AssetKind.LivePhoto
+                    ? JobItemStatus.AwaitingPartner
+                    : JobItemStatus.Failed;
+                var updated = staged.Item with
+                {
+                    Status = partnerStatus,
+                    FailureCategory = FailureCategory.DeviceDisconnected,
+                    ErrorMessage = "同组配对资源未完整复制，已取消提交以避免产生残缺实况，请重试",
+                    UpdatedAtUtc = _clock.UtcNow
+                };
+                itemMap[(group.GroupId, staged.Candidate.SourceKey)] = updated;
+                await _store.UpdateImportItemAsync(updated, cancellationToken).ConfigureAwait(false);
+                completedCount++;
+            }
+
+            foreach (var (res, item, reason, _, _) in duplicateResources)
+            {
+                var skipped = item with
+                {
+                    Status = JobItemStatus.SkippedDuplicate,
+                    ErrorMessage = reason,
+                    UpdatedAtUtc = _clock.UtcNow
+                };
+                itemMap[(group.GroupId, res.SourceKey)] = skipped;
+                await _store.UpdateImportItemAsync(skipped, cancellationToken).ConfigureAwait(false);
+                completedCount++;
+            }
+
+            foreach (var (res, item, cat, err) in failedResources)
+            {
+                var failed = item with
+                {
+                    Status = JobItemStatus.Failed,
+                    FailureCategory = cat,
+                    ErrorMessage = err,
+                    UpdatedAtUtc = _clock.UtcNow
+                };
+                itemMap[(group.GroupId, res.SourceKey)] = failed;
+                await _store.UpdateImportItemAsync(failed, cancellationToken).ConfigureAwait(false);
+                completedCount++;
+            }
+
+            return (completedCount, totalBytesCopiedSoFar);
+        }
+
+        // Complete group: inspect staged metadata, write GroupCommitJournal, move to target, commit SQLite
+        var committedAssetId = AssetId.New();
+        var groupMetaList = new List<(
+            DeviceMediaCandidate Candidate,
+            ImportItemRecord Item,
+            string StagingAbsPath,
+            string StagingRelPath,
+            string Sha256,
+            long Bytes,
+            SniffedMediaInfo Sniffed,
+            MediaMetadata Metadata)>();
+
+        foreach (var staged in stagedResources)
+        {
+            var header = ReadHeader(staged.StagingAbsPath);
+            var sniffed = MediaTypeSniffer.Sniff(staged.Candidate.FileName, header);
+            var meta = await _metadataReader.ReadMetadataAsync(staged.StagingAbsPath, sniffed, cancellationToken)
+                .ConfigureAwait(false);
+            groupMetaList.Add((staged.Candidate, staged.Item, staged.StagingAbsPath, staged.StagingRelPath,
+                staged.Sha256, staged.Bytes, sniffed, meta));
+        }
+
+        var primaryEntry = groupMetaList.FirstOrDefault(e => e.Candidate.Role == FileRole.Photo);
+        if (primaryEntry.Candidate is null)
+        {
+            primaryEntry = groupMetaList[0];
+        }
+
+        var resolvedTime = CaptureTimeResolver.Resolve(
+            primaryEntry.Metadata.CaptureTimeSource == CaptureTimeSource.ExifDateTimeOriginal ? primaryEntry.Metadata.CaptureTimeUtc : null,
+            primaryEntry.Metadata.CaptureTimeSource == CaptureTimeSource.QuickTimeCreationDate ? primaryEntry.Metadata.CaptureTimeUtc : null,
+            primaryEntry.Candidate.CaptureTimeUtc ?? primaryEntry.Candidate.ModifiedUtc ?? _clock.UtcNow,
+            primaryEntry.Metadata.CaptureOffsetMinutes);
+
+        var targetRelDir = ImportTargetPathPlanner.PlanRelativeDirectory(resolvedTime.CaptureSortTimeUtc, committedAssetId);
+        var plannedInGroup = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var journalEntries = new List<GroupCommitFileEntry>();
+
+        foreach (var entry in groupMetaList)
+        {
+            var targetRel = ImportTargetPathPlanner.PlanNonOverwritingRelativePath(
+                targetRelDir,
+                entry.Candidate.FileName,
+                rel =>
+                {
+                    var normalized = NormalizeRel(rel);
+                    if (plannedInGroup.Contains(normalized)) return true;
+                    var abs = Path.Combine(library.RootPath, normalized);
+                    return File.Exists(abs);
+                });
+
+            var normalizedTargetRel = NormalizeRel(targetRel);
+            plannedInGroup.Add(normalizedTargetRel);
+
+            journalEntries.Add(new GroupCommitFileEntry(
+                entry.Item.Id,
+                entry.Candidate.SourceKey,
+                entry.Candidate.Role,
+                entry.Candidate.FileName,
+                entry.StagingRelPath,
+                normalizedTargetRel,
+                entry.Bytes,
+                entry.Sha256,
+                resolvedTime.CaptureSortTimeUtc,
+                resolvedTime.CaptureOffsetMinutes,
+                resolvedTime.Source,
+                entry.Metadata.AppleContentIdentifier ?? entry.Candidate.AppleContentIdentifier,
+                entry.Metadata.Width,
+                entry.Metadata.Height,
+                entry.Metadata.DurationSeconds,
+                entry.Candidate.ModifiedUtc ?? entry.Candidate.CaptureTimeUtc));
+        }
+
+        var journal = new GroupCommitJournal(
+            group.GroupId,
+            jobId,
+            library.Id,
+            group.PlannedKind,
+            _clock.UtcNow,
+            journalEntries,
+            FilesMovedToTarget: false,
+            DatabaseCommitted: false);
+
+        var journalPath = Path.Combine(txDir, $"{group.GroupId:N}.json");
+        await AtomicJsonSettingsStore.WriteJsonAtomicallyAsync(journalPath, journal, cancellationToken)
+            .ConfigureAwait(false);
+
+        // Move staged files to final paths on same volume (never overwrite)
+        foreach (var je in journalEntries)
+        {
+            var srcAbs = Path.Combine(library.RootPath, je.StagingRelativePath);
+            var dstAbs = Path.Combine(library.RootPath, je.TargetRelativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(dstAbs)!);
+            File.Move(srcAbs, dstAbs, overwrite: false);
+        }
+
+        journal = journal with { FilesMovedToTarget = true };
+        await AtomicJsonSettingsStore.WriteJsonAtomicallyAsync(journalPath, journal, cancellationToken)
+            .ConfigureAwait(false);
+
+        await CommitJournalToStoreAsync(library, deviceId, journal, committedAssetId, itemMap, cancellationToken)
+            .ConfigureAwait(false);
+
+        // Update local dedup caches for remainder of this batch
+        foreach (var je in journalEntries)
+        {
+            knownFiles.Add(new KnownLibraryFileEntry(
+                AssetFileId.New(), committedAssetId, je.TargetRelativePath, je.FileName, je.SizeBytes, je.Sha256));
+            knownSources.Add(new KnownSourceIndexEntry(je.SourceKey, je.SizeBytes, je.Sha256, committedAssetId));
+            completedCount++;
+        }
+
+        TryDeleteFile(journalPath);
+
+        progress?.Report(new ImportProgress(
+            jobId,
+            getTotalItems(),
+            completedCount,
+            itemMap.Values.Count(v => v.Status == JobItemStatus.Succeeded),
+            itemMap.Values.Count(v => v.Status == JobItemStatus.SkippedDuplicate),
+            itemMap.Values.Count(v => v.Status == JobItemStatus.AwaitingPartner),
+            itemMap.Values.Count(v => v.Status == JobItemStatus.Failed),
+            primaryEntry.Candidate.FileName,
+            primaryEntry.Bytes,
+            primaryEntry.Bytes,
+            PhaseDescription: phaseDescription,
+            CurrentFolderIndex: currentFolderIndex,
+            TotalFolders: totalFolders,
+            CurrentFolderName: currentFolderName,
+            ScannedObjects: scannedObjects,
+            TotalDeviceObjects: totalDeviceObjects,
+            TotalBytesCopiedSoFar: totalBytesCopiedSoFar,
+            BytesPerSecond: ComputeBytesPerSecond(totalBytesCopiedSoFar, transferSw)));
+
+        return (completedCount, totalBytesCopiedSoFar);
+    }
+
+    private static double ComputeBytesPerSecond(long totalBytes, Stopwatch sw)
+    {
+        var secs = sw.Elapsed.TotalSeconds;
+        return secs > 0.05 ? totalBytes / secs : 0;
     }
 
     public async Task<ImportJobRecord> RetryFailedItemsAsync(
@@ -812,7 +1321,7 @@ public sealed class TransactionalImportCoordinator : IImportCoordinator
                 IsImportedByApp: true,
                 DecodeFailureKind.None));
 
-            sourceLinks.Add((je.SourceKey, afId, je.FileName, je.SizeBytes, modUtc));
+            sourceLinks.Add((je.SourceKey, afId, je.FileName, je.SizeBytes, je.DeviceModifiedUtc ?? modUtc));
 
             if (itemMap.TryGetValue((journal.GroupId, je.SourceKey), out var existingItem))
             {

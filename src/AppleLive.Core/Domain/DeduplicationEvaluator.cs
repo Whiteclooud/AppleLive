@@ -20,10 +20,33 @@ public sealed record DeduplicationDecision(
     bool IsDuplicate,
     bool RequiresContentHashCheck,
     AssetId? MatchedAssetId,
-    string Reason);
+    string Reason,
+    AssetFileId? MatchedAssetFileId = null);
 
 public static class DeduplicationEvaluator
 {
+    /// <summary>
+    /// Builds a deterministic WPD source key that survives USB reconnects where Apple's WPD driver
+    /// regenerates volatile PTP session handles in WPD_OBJECT_PERSISTENT_UNIQUE_ID.
+    /// Used strictly as a fast pre-check after an initial SHA-256-verified commit.
+    /// </summary>
+    public static string BuildStableWpdSourceKey(
+        string folderHint,
+        string fileName,
+        long sizeBytes,
+        DateTimeOffset? deviceTimeUtc,
+        string fallbackPersistentId)
+    {
+        if (sizeBytes > 0 && deviceTimeUtc.HasValue)
+        {
+            var normalizedFolder = (folderHint ?? string.Empty).Trim().Replace('\\', '/').Trim('/').ToLowerInvariant();
+            var normalizedFile = (fileName ?? string.Empty).Trim().ToLowerInvariant();
+            var ticks = deviceTimeUtc.Value.ToUniversalTime().UtcTicks;
+            return $"wpd:{normalizedFolder}/{normalizedFile}|{sizeBytes}|{ticks}";
+        }
+
+        return fallbackPersistentId;
+    }
     /// <summary>
     /// Evaluates whether a device candidate is already backed up.
     /// Never skips solely on filename! If hash is available, exact SizeBytes + ContentSha256
@@ -54,7 +77,8 @@ public static class DeduplicationEvaluator
                     true,
                     false,
                     matchedByHash.AssetId,
-                    $"大小与 SHA-256 与已有文件 {matchedByHash.RelativePath} 一致");
+                    $"大小与 SHA-256 与已有文件 {matchedByHash.RelativePath} 一致",
+                    matchedByHash.FileId);
             }
 
             // Same filename but different SHA-256 MUST NOT be skipped!

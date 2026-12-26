@@ -16,6 +16,8 @@ public sealed partial class TasksViewModel : ObservableObject
 
     private LibraryRecord? _library;
     private CancellationTokenSource? _importCts;
+    private readonly object _pauseLock = new();
+    private TaskCompletionSource<bool>? _pauseTcs;
 
     public ObservableCollection<ImportJobRecord> ImportJobs { get; } = [];
     public ObservableCollection<ImportItemRecord> SelectedImportItems { get; } = [];
@@ -30,6 +32,12 @@ public sealed partial class TasksViewModel : ObservableObject
     private bool _isBusy;
 
     public bool IsNotBusy => !IsBusy;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(PauseResumeButtonText))]
+    private bool _isPaused;
+
+    public string PauseResumeButtonText => IsPaused ? "继续" : "暂停";
 
     [ObservableProperty]
     private bool _autoImportOnConnect;
@@ -116,26 +124,50 @@ public sealed partial class TasksViewModel : ObservableObject
         if (IsBusy) return;
 
         IsBusy = true;
+        IsPaused = false;
+        ResetPauseGate();
         _importCts = new CancellationTokenSource();
         StatusMessage = null;
         ProgressRatio = 0;
-        ProgressText = "正在连接 iPhone 并读取媒体目录（可随时点击取消）...";
+        ProgressText = "正在连接 iPhone 并快速读取目录总览（可随时点击暂停或取消）...";
         try
         {
-            var scanProgress = new Progress<string>(msg => ProgressText = msg);
-            var plan = await _importCoordinator.BuildPlanAsync(_library, maxCandidates, scanProgress, _importCts.Token);
-            var toCopyGroups = plan.Items.Count(i => !i.IsSkippedDuplicate && !i.IsBlocked);
-            var skippedGroups = plan.Items.Count(i => i.IsSkippedDuplicate);
-            ProgressText = $"计划就绪：共 {plan.Items.Count} 组（待复制 {toCopyGroups} 组，重复跳过 {skippedGroups} 组），开始备份（随时可点取消并保留已备份部分）...";
-
             var progress = new Progress<ImportProgress>(p =>
             {
-                ProgressRatio = p.TotalItems > 0 ? (double)p.CompletedItems / p.TotalItems : 0;
-                ProgressText = $"正在备份 {p.CurrentFileName ?? ""} ({p.CompletedItems}/{p.TotalItems}) · 成功 {p.SucceededItems} / 重复跳过 {p.SkippedDuplicateItems} / 失败 {p.FailedItems}";
+                if (p.TotalDeviceObjects > 0)
+                {
+                    ProgressRatio = Math.Clamp((double)p.ScannedObjects / p.TotalDeviceObjects, 0, 1);
+                }
+                else if (p.TotalItems > 0)
+                {
+                    ProgressRatio = Math.Clamp((double)p.CompletedItems / p.TotalItems, 0, 1);
+                }
+
+                var prefix = IsPaused ? "[已暂停] " : string.Empty;
+                var speedText = p.BytesPerSecond > 1024
+                    ? $" · {p.BytesPerSecond / (1024.0 * 1024.0):F1} MB/s"
+                    : string.Empty;
+
+                if (!string.IsNullOrWhiteSpace(p.PhaseDescription) && string.IsNullOrWhiteSpace(p.CurrentFileName))
+                {
+                    ProgressText = $"{prefix}{p.PhaseDescription} · 成功 {p.SucceededItems} / 重复跳过 {p.SkippedDuplicateItems} / 失败 {p.FailedItems}{speedText}";
+                    return;
+                }
+
+                var folderPart = p.TotalFolders > 0
+                    ? $"目录 {p.CurrentFolderIndex}/{p.TotalFolders} ({p.CurrentFolderName}) · "
+                    : string.Empty;
+                var scanPart = p.TotalDeviceObjects > 0
+                    ? $"扫描 {p.ScannedObjects}/{p.TotalDeviceObjects} · "
+                    : string.Empty;
+                ProgressText = $"{prefix}{folderPart}{scanPart}正在备份 {p.CurrentFileName ?? ""} · 成功 {p.SucceededItems} / 重复跳过 {p.SkippedDuplicateItems} / 失败 {p.FailedItems}{speedText}";
             });
 
-            var job = await _importCoordinator.StartAsync(
-                new ImportRequest(_library.Id, plan, userConfirmedTarget),
+            var job = await _importCoordinator.RunStreamingImportAsync(
+                _library,
+                userConfirmedTarget,
+                maxCandidates,
+                WaitIfPausedAsync,
                 progress,
                 _importCts.Token);
 
@@ -143,7 +175,7 @@ public sealed partial class TasksViewModel : ObservableObject
             SelectedImportJob = job;
             if (job.IsCancelled)
             {
-                ProgressText = $"已安全取消：本次已保存 {job.SucceededItems} 个文件到图库，未完成临时文件已清理（下次增量备份会自动跳过已完成项）";
+                ProgressText = $"已安全取消：本次已保存 {job.SucceededItems} 个文件，重复跳过 {job.SkippedDuplicateItems} 个，未完成临时文件已清理（下次增量备份会自动跳过已完成项）";
             }
             else
             {
@@ -163,9 +195,29 @@ public sealed partial class TasksViewModel : ObservableObject
         }
         finally
         {
+            ResumeInternal();
+            IsPaused = false;
             IsBusy = false;
             _importCts?.Dispose();
             _importCts = null;
+        }
+    }
+
+    [RelayCommand]
+    public void TogglePauseImport()
+    {
+        if (!IsBusy) return;
+        if (IsPaused)
+        {
+            ResumeInternal();
+            IsPaused = false;
+            ProgressText = "已恢复备份，正在继续处理...";
+        }
+        else
+        {
+            PauseInternal();
+            IsPaused = true;
+            ProgressText = $"[已暂停] {ProgressText.Replace("[已暂停] ", string.Empty, StringComparison.Ordinal)}";
         }
     }
 
@@ -174,8 +226,51 @@ public sealed partial class TasksViewModel : ObservableObject
     {
         if (_importCts is not null)
         {
+            ResumeInternal();
+            IsPaused = false;
             ProgressText = "正在安全停止并清理当前未完成临时文件...";
             _importCts.Cancel();
+        }
+    }
+
+    private void PauseInternal()
+    {
+        lock (_pauseLock)
+        {
+            _pauseTcs ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+    }
+
+    private void ResumeInternal()
+    {
+        TaskCompletionSource<bool>? toRelease;
+        lock (_pauseLock)
+        {
+            toRelease = _pauseTcs;
+            _pauseTcs = null;
+        }
+        toRelease?.TrySetResult(true);
+    }
+
+    private void ResetPauseGate()
+    {
+        lock (_pauseLock)
+        {
+            _pauseTcs = null;
+        }
+    }
+
+    private async Task WaitIfPausedAsync(CancellationToken cancellationToken)
+    {
+        Task? waitTask;
+        lock (_pauseLock)
+        {
+            waitTask = _pauseTcs?.Task;
+        }
+
+        if (waitTask is not null)
+        {
+            await waitTask.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 

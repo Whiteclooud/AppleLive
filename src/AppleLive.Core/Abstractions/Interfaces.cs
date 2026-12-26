@@ -50,8 +50,19 @@ public interface ILibraryStore
     Task UpdateAssetFileSha256Async(LibraryId libraryId, AssetFileId fileId, string sha256, CancellationToken cancellationToken = default);
 
     Task RecordImportJobStartAsync(ImportJobRecord job, IReadOnlyList<ImportItemRecord> items, CancellationToken cancellationToken = default);
+    Task UpsertImportItemsAsync(LibraryId libraryId, IReadOnlyList<ImportItemRecord> items, CancellationToken cancellationToken = default);
     Task UpdateImportItemAsync(ImportItemRecord item, CancellationToken cancellationToken = default);
     Task CompleteImportJobAsync(ImportJobRecord job, CancellationToken cancellationToken = default);
+    Task RecordVerifiedSourceLinkAsync(
+        LibraryId libraryId,
+        DeviceId deviceId,
+        string sourceKey,
+        AssetFileId assetFileId,
+        AssetId assetId,
+        string fileName,
+        long sizeBytes,
+        DateTimeOffset? modifiedUtc,
+        CancellationToken cancellationToken = default);
     Task RegisterImportedGroupAsync(
         LibraryId libraryId,
         DeviceId deviceId,
@@ -123,6 +134,14 @@ public interface IPhoneMediaSource
     Task<Stream> OpenReadAsync(DeviceResourceId resourceId, CancellationToken cancellationToken = default);
 }
 
+public interface IFolderStreamingPhoneMediaSource : IPhoneMediaSource
+{
+    IAsyncEnumerable<DeviceFolderBatch> EnumerateByFolderAsync(
+        int? maxCandidates = null,
+        IProgress<string>? scanProgress = null,
+        CancellationToken cancellationToken = default);
+}
+
 public interface IImportCoordinator
 {
     Task<ImportPlan> BuildPlanAsync(
@@ -131,6 +150,13 @@ public interface IImportCoordinator
         IProgress<string>? scanStatusProgress = null,
         CancellationToken cancellationToken = default);
     Task<ImportJobRecord> StartAsync(ImportRequest request, IProgress<ImportProgress>? progress = null, CancellationToken cancellationToken = default);
+    Task<ImportJobRecord> RunStreamingImportAsync(
+        LibraryRecord library,
+        bool userConfirmedTargetDirectory,
+        int? maxCandidates = null,
+        Func<CancellationToken, Task>? waitIfPausedAsync = null,
+        IProgress<ImportProgress>? progress = null,
+        CancellationToken cancellationToken = default);
     Task<ImportJobRecord> RetryFailedItemsAsync(LibraryRecord library, ImportJobId jobId, IProgress<ImportProgress>? progress = null, CancellationToken cancellationToken = default);
     Task<TransactionRecoveryReport> RecoverInterruptedTransactionsAsync(LibraryRecord library, CancellationToken cancellationToken = default);
 }

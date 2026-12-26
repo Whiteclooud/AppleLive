@@ -393,6 +393,7 @@ public sealed class ViewModelsTests
     {
         public Task<ImportPlan> BuildPlanAsync(LibraryRecord library, int? maxCandidates = null, IProgress<string>? scanStatusProgress = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<ImportJobRecord> StartAsync(ImportRequest request, IProgress<ImportProgress>? progress = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<ImportJobRecord> RunStreamingImportAsync(LibraryRecord library, bool userConfirmedTargetDirectory, int? maxCandidates = null, Func<CancellationToken, Task>? waitIfPausedAsync = null, IProgress<ImportProgress>? progress = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<ImportJobRecord> RetryFailedItemsAsync(LibraryRecord library, ImportJobId jobId, IProgress<ImportProgress>? progress = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<TransactionRecoveryReport> RecoverInterruptedTransactionsAsync(LibraryRecord library, CancellationToken cancellationToken = default) =>
             Task.FromResult(new TransactionRecoveryReport(0, 0, 0, Array.Empty<string>()));
@@ -507,6 +508,8 @@ public sealed class ViewModelsTests
         public Task<IReadOnlyList<KnownLibraryFileEntry>> GetKnownFilesAsync(LibraryId libraryId, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<KnownLibraryFileEntry>>([]);
         public Task UpdateAssetFileSha256Async(LibraryId libraryId, AssetFileId fileId, string sha256, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task RecordImportJobStartAsync(ImportJobRecord job, IReadOnlyList<ImportItemRecord> items, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task UpsertImportItemsAsync(LibraryId libraryId, IReadOnlyList<ImportItemRecord> items, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task RecordVerifiedSourceLinkAsync(LibraryId libraryId, DeviceId deviceId, string sourceKey, AssetFileId assetFileId, AssetId assetId, string fileName, long sizeBytes, DateTimeOffset? modifiedUtc, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task UpdateImportItemAsync(ImportItemRecord item, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task CompleteImportJobAsync(ImportJobRecord job, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task RegisterImportedGroupAsync(LibraryId libraryId, DeviceId deviceId, AssetRecord asset, IReadOnlyList<AssetFileRecord> files, IReadOnlyList<(string SourceKey, AssetFileId AssetFileId, string FileName, long SizeBytes, DateTimeOffset? ModifiedUtc)> sourceLinks, IReadOnlyList<ImportItemRecord> updatedItems, CancellationToken cancellationToken = default) => Task.CompletedTask;

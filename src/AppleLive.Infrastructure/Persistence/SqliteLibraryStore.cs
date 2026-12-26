@@ -679,6 +679,81 @@ public sealed class SqliteLibraryStore : ILibraryStore
         }
     }
 
+    public async Task UpsertImportItemsAsync(
+        LibraryId libraryId,
+        IReadOnlyList<ImportItemRecord> items,
+        CancellationToken cancellationToken = default)
+    {
+        if (items.Count == 0) return;
+
+        var dbPath = _paths.GetCatalogDbPath(libraryId);
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            SchemaMigrator.EnsureMigrated(dbPath);
+            await using var conn = OpenConfiguredConnection(dbPath);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var item in items)
+            {
+                await UpsertImportItemTxAsync(conn, tx, item, cancellationToken).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task RecordVerifiedSourceLinkAsync(
+        LibraryId libraryId,
+        DeviceId deviceId,
+        string sourceKey,
+        AssetFileId assetFileId,
+        AssetId assetId,
+        string fileName,
+        long sizeBytes,
+        DateTimeOffset? modifiedUtc,
+        CancellationToken cancellationToken = default)
+    {
+        var dbPath = _paths.GetCatalogDbPath(libraryId);
+        if (!File.Exists(dbPath)) return;
+
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            SchemaMigrator.EnsureMigrated(dbPath);
+            await using var conn = OpenConfiguredConnection(dbPath);
+            await using var srcCmd = conn.CreateCommand();
+            srcCmd.CommandText = """
+                INSERT INTO SourceItems (Id, LibraryId, DeviceId, SourceKey, AssetFileId, AssetId, FileName, SizeBytes, ModifiedUtcTicks, RecordedAtUtc)
+                VALUES ($id, $lib, $dev, $key, $afId, $aId, $name, $size, $modTicks, $now)
+                ON CONFLICT(LibraryId, DeviceId, SourceKey) DO UPDATE SET
+                    AssetFileId = excluded.AssetFileId,
+                    AssetId = excluded.AssetId,
+                    SizeBytes = excluded.SizeBytes,
+                    ModifiedUtcTicks = excluded.ModifiedUtcTicks,
+                    RecordedAtUtc = excluded.RecordedAtUtc;
+                """;
+            srcCmd.Parameters.AddWithValue("$id", Guid.NewGuid().ToString("D"));
+            srcCmd.Parameters.AddWithValue("$lib", libraryId.ToString());
+            srcCmd.Parameters.AddWithValue("$dev", deviceId.Value);
+            srcCmd.Parameters.AddWithValue("$key", sourceKey);
+            srcCmd.Parameters.AddWithValue("$afId", assetFileId.ToString());
+            srcCmd.Parameters.AddWithValue("$aId", assetId.ToString());
+            srcCmd.Parameters.AddWithValue("$name", fileName);
+            srcCmd.Parameters.AddWithValue("$size", sizeBytes);
+            srcCmd.Parameters.AddWithValue("$modTicks", modifiedUtc.HasValue ? modifiedUtc.Value.ToUniversalTime().UtcTicks : DBNull.Value);
+            srcCmd.Parameters.AddWithValue("$now", _clock.UtcNow.ToString("O"));
+            await srcCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
     public async Task UpdateImportItemAsync(ImportItemRecord item, CancellationToken cancellationToken = default)
     {
         // Locate DB owning this job across registered libraries

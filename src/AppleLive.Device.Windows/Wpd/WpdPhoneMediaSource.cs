@@ -8,7 +8,7 @@ using AppleLive.Core.Models;
 
 namespace AppleLive.Device.Windows.Wpd;
 
-public sealed class WpdPhoneMediaSource : IPhoneMediaSource, IDisposable
+public sealed class WpdPhoneMediaSource : IFolderStreamingPhoneMediaSource, IDisposable
 {
     private const string ClientName = "AppleLive";
 
@@ -57,6 +57,43 @@ public sealed class WpdPhoneMediaSource : IPhoneMediaSource, IDisposable
             await foreach (var item in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
                 yield return item;
+            }
+        }
+        finally
+        {
+            linkedCts.Cancel();
+            try
+            {
+                await producer.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected when caller stops early or cancels
+            }
+        }
+    }
+
+    public async IAsyncEnumerable<DeviceFolderBatch> EnumerateByFolderAsync(
+        int? maxCandidates = null,
+        IProgress<string>? scanProgress = null,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        var channel = Channel.CreateBounded<DeviceFolderBatch>(new BoundedChannelOptions(4)
+        {
+            SingleWriter = true,
+            SingleReader = true
+        });
+
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var producer = Task.Run(
+            () => ProduceFolderBatches(channel.Writer, maxCandidates, scanProgress, linkedCts.Token),
+            CancellationToken.None);
+
+        try
+        {
+            await foreach (var batch in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                yield return batch;
             }
         }
         finally
@@ -251,13 +288,19 @@ public sealed class WpdPhoneMediaSource : IPhoneMediaSource, IDisposable
                         var persistentId = TryGetString(vals, WpdGuids.WPD_OBJECT_PERSISTENT_UNIQUE_ID) ?? childId;
                         var modDate = TryGetFileTimeOrVariantDate(vals, WpdGuids.WPD_OBJECT_DATE_MODIFIED);
                         var createdDate = TryGetFileTimeOrVariantDate(vals, WpdGuids.WPD_OBJECT_DATE_CREATED);
+                        var stableSourceKey = DeduplicationEvaluator.BuildStableWpdSourceKey(
+                            folderHint,
+                            name,
+                            checked((long)size),
+                            modDate ?? createdDate,
+                            persistentId);
                         var role = InferRole(name);
                         var isUnreadable = size == 0;
 
                         candidate = new DeviceMediaCandidate(
                             deviceId,
                             new DeviceResourceId(childId),
-                            persistentId,
+                            stableSourceKey,
                             name,
                             folderHint,
                             role,
@@ -300,6 +343,272 @@ public sealed class WpdPhoneMediaSource : IPhoneMediaSource, IDisposable
             CloseAndReleaseDevice(device);
             ReleaseCom(manager);
             writer.TryComplete(failure);
+        }
+    }
+
+    private void ProduceFolderBatches(
+        ChannelWriter<DeviceFolderBatch> writer,
+        int? maxCandidates,
+        IProgress<string>? scanProgress,
+        CancellationToken cancellationToken)
+    {
+        Exception? failure = null;
+        IPortableDeviceManager? manager = null;
+        IPortableDevice? device = null;
+        IPortableDeviceContent? content = null;
+        IPortableDeviceProperties? properties = null;
+        IPortableDeviceKeyCollection? folderKeys = null;
+        IPortableDeviceKeyCollection? fileKeys = null;
+
+        try
+        {
+            manager = (IPortableDeviceManager)WpdNativeMethods.CreateComInstance(WpdGuids.ClsidPortableDeviceManager)!;
+            var apple = FindAppleDevice(manager, GetAllWpdDeviceIds(manager));
+            if (apple is null) return;
+
+            var (pnpId, _) = apple.Value;
+            var deviceId = new DeviceId(pnpId);
+            device = OpenDevice(pnpId);
+            device.Content(out content);
+            content.Properties(out properties);
+
+            folderKeys = (IPortableDeviceKeyCollection)WpdNativeMethods.CreateComInstance(WpdGuids.ClsidPortableDeviceKeyCollection)!;
+            var fk1 = WpdGuids.WPD_OBJECT_NAME; folderKeys.Add(ref fk1);
+            var fk2 = WpdGuids.WPD_OBJECT_ORIGINAL_FILE_NAME; folderKeys.Add(ref fk2);
+            var fk3 = WpdGuids.WPD_OBJECT_CONTENT_TYPE; folderKeys.Add(ref fk3);
+
+            fileKeys = (IPortableDeviceKeyCollection)WpdNativeMethods.CreateComInstance(WpdGuids.ClsidPortableDeviceKeyCollection)!;
+            var k1 = WpdGuids.WPD_OBJECT_NAME; fileKeys.Add(ref k1);
+            var k2 = WpdGuids.WPD_OBJECT_ORIGINAL_FILE_NAME; fileKeys.Add(ref k2);
+            var k3 = WpdGuids.WPD_OBJECT_CONTENT_TYPE; fileKeys.Add(ref k3);
+            var k4 = WpdGuids.WPD_OBJECT_SIZE; fileKeys.Add(ref k4);
+            var k5 = WpdGuids.WPD_OBJECT_DATE_MODIFIED; fileKeys.Add(ref k5);
+            var k6 = WpdGuids.WPD_OBJECT_DATE_CREATED; fileKeys.Add(ref k6);
+            var k7 = WpdGuids.WPD_OBJECT_PERSISTENT_UNIQUE_ID; fileKeys.Add(ref k7);
+
+            scanProgress?.Report("正在快速读取 iPhone 相册目录结构...");
+
+            // Fast tree discovery: list object IDs only and inspect folder metadata nodes.
+            var leafFolders = new List<(string FolderPath, List<string> ChildIds)>();
+            var stack = new Stack<(string ObjectId, string FolderPath, bool IsRoot)>();
+            stack.Push(("DEVICE", string.Empty, true));
+
+            while (stack.Count > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var (parentId, folderPath, isRoot) = stack.Pop();
+                var childIds = ListChildObjectIds(content, parentId);
+                if (childIds.Count == 0) continue;
+
+                var nonFolderChildren = new List<string>();
+                if (isRoot)
+                {
+                    foreach (var cid in childIds)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var (isFolder, name) = InspectNodeTypeAndName(properties, folderKeys, cid);
+                        if (isFolder)
+                        {
+                            var nextPath = string.IsNullOrEmpty(folderPath) ? name : $"{folderPath}/{name}";
+                            stack.Push((cid, nextPath, false));
+                        }
+                        else
+                        {
+                            nonFolderChildren.Add(cid);
+                        }
+                    }
+
+                    if (nonFolderChildren.Count > 0)
+                    {
+                        leafFolders.Add((string.IsNullOrEmpty(folderPath) ? "Root" : folderPath, nonFolderChildren));
+                    }
+                }
+                else
+                {
+                    // Check storage-level vs DCIM/month-level directories cheaply by inspecting the first child.
+                    var (firstIsFolder, _) = InspectNodeTypeAndName(properties, folderKeys, childIds[0]);
+                    if (firstIsFolder)
+                    {
+                        foreach (var cid in childIds)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            var (isFolder, name) = InspectNodeTypeAndName(properties, folderKeys, cid);
+                            if (isFolder)
+                            {
+                                var nextPath = string.IsNullOrEmpty(folderPath) ? name : $"{folderPath}/{name}";
+                                stack.Push((cid, nextPath, false));
+                            }
+                            else
+                            {
+                                nonFolderChildren.Add(cid);
+                            }
+                        }
+
+                        if (nonFolderChildren.Count > 0)
+                        {
+                            leafFolders.Add((folderPath, nonFolderChildren));
+                        }
+                    }
+                    else
+                    {
+                        leafFolders.Add((folderPath, childIds));
+                    }
+                }
+            }
+
+            leafFolders.Sort((a, b) => string.Compare(a.FolderPath, b.FolderPath, StringComparison.OrdinalIgnoreCase));
+            var totalFolders = leafFolders.Count;
+            var totalDeviceObjects = leafFolders.Sum(f => f.ChildIds.Count);
+            scanProgress?.Report($"目录总览完成：共 {totalFolders} 个目录 / {totalDeviceObjects} 个对象，开始按目录边扫描边备份...");
+
+            var totalCandidatesEmitted = 0;
+            var totalScannedObjects = 0;
+            var stopAfterLimit = false;
+
+            for (var fIdx = 0; fIdx < totalFolders && !stopAfterLimit; fIdx++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var (folderPath, childIds) = leafFolders[fIdx];
+                var batchCandidates = new List<DeviceMediaCandidate>();
+
+                foreach (var childId in childIds)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    totalScannedObjects++;
+
+                    IPortableDeviceValues? vals = null;
+                    try
+                    {
+                        properties.GetValues(childId, fileKeys, out vals);
+                        var contentType = TryGetGuid(vals, WpdGuids.WPD_OBJECT_CONTENT_TYPE);
+                        var origName = TryGetString(vals, WpdGuids.WPD_OBJECT_ORIGINAL_FILE_NAME);
+                        var objName = TryGetString(vals, WpdGuids.WPD_OBJECT_NAME);
+                        var name = PickBestFileName(origName, objName, childId);
+
+                        if (contentType == WpdGuids.WpdContentTypeFolder ||
+                            contentType == WpdGuids.WpdContentTypeFunctionalObject)
+                        {
+                            continue;
+                        }
+
+                        if (!MediaTypeSniffer.IsCandidateExtension(name))
+                        {
+                            continue;
+                        }
+
+                        if (maxCandidates is { } limit && totalCandidatesEmitted + batchCandidates.Count >= limit)
+                        {
+                            var lastName = batchCandidates.Count > 0 ? batchCandidates[^1].FileName : null;
+                            if (lastName is null ||
+                                !string.Equals(
+                                    Path.GetFileNameWithoutExtension(lastName),
+                                    Path.GetFileNameWithoutExtension(name),
+                                    StringComparison.OrdinalIgnoreCase))
+                            {
+                                stopAfterLimit = true;
+                                break;
+                            }
+                        }
+
+                        var size = TryGetUlong(vals, WpdGuids.WPD_OBJECT_SIZE);
+                        var persistentId = TryGetString(vals, WpdGuids.WPD_OBJECT_PERSISTENT_UNIQUE_ID) ?? childId;
+                        var modDate = TryGetFileTimeOrVariantDate(vals, WpdGuids.WPD_OBJECT_DATE_MODIFIED);
+                        var createdDate = TryGetFileTimeOrVariantDate(vals, WpdGuids.WPD_OBJECT_DATE_CREATED);
+                        var stableSourceKey = DeduplicationEvaluator.BuildStableWpdSourceKey(
+                            folderPath,
+                            name,
+                            checked((long)size),
+                            modDate ?? createdDate,
+                            persistentId);
+                        var role = InferRole(name);
+                        var isUnreadable = size == 0;
+
+                        batchCandidates.Add(new DeviceMediaCandidate(
+                            deviceId,
+                            new DeviceResourceId(childId),
+                            stableSourceKey,
+                            name,
+                            folderPath,
+                            role,
+                            checked((long)size),
+                            modDate,
+                            createdDate ?? modDate,
+                            AppleContentIdentifier: null,
+                            IsCloudOnlyOrUnreadable: isUnreadable,
+                            UnreadableReason: isUnreadable ? "设备端资源大小为 0，可能仅存于 iCloud 或尚未下载到本地" : null));
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        // Skip individual unreadable WPD node without halting enumeration
+                    }
+                    finally
+                    {
+                        ReleaseCom(vals);
+                    }
+
+                    if (totalScannedObjects == 1 || totalScannedObjects % 15 == 0)
+                    {
+                        scanProgress?.Report(
+                            $"正在读取目录 {fIdx + 1}/{totalFolders} ({folderPath}) · 已扫描 {totalScannedObjects}/{totalDeviceObjects} 项...");
+                    }
+                }
+
+                totalCandidatesEmitted += batchCandidates.Count;
+                var batch = new DeviceFolderBatch(
+                    FolderIndex: fIdx + 1,
+                    TotalFolders: totalFolders,
+                    TotalDeviceObjects: totalDeviceObjects,
+                    FolderPath: folderPath,
+                    RawObjectCount: childIds.Count,
+                    Candidates: batchCandidates);
+
+                writer.WriteAsync(batch, cancellationToken).AsTask().GetAwaiter().GetResult();
+            }
+        }
+        catch (Exception ex)
+        {
+            failure = ex;
+        }
+        finally
+        {
+            ReleaseCom(fileKeys);
+            ReleaseCom(folderKeys);
+            ReleaseCom(properties);
+            ReleaseCom(content);
+            CloseAndReleaseDevice(device);
+            ReleaseCom(manager);
+            writer.TryComplete(failure);
+        }
+    }
+
+    private static (bool IsFolder, string Name) InspectNodeTypeAndName(
+        IPortableDeviceProperties properties,
+        IPortableDeviceKeyCollection folderKeys,
+        string objectId)
+    {
+        IPortableDeviceValues? vals = null;
+        try
+        {
+            properties.GetValues(objectId, folderKeys, out vals);
+            var contentType = TryGetGuid(vals, WpdGuids.WPD_OBJECT_CONTENT_TYPE);
+            var origName = TryGetString(vals, WpdGuids.WPD_OBJECT_ORIGINAL_FILE_NAME);
+            var objName = TryGetString(vals, WpdGuids.WPD_OBJECT_NAME);
+            var name = PickBestFileName(origName, objName, objectId);
+            var isFolder = contentType == WpdGuids.WpdContentTypeFolder ||
+                           contentType == WpdGuids.WpdContentTypeFunctionalObject;
+            return (isFolder, name);
+        }
+        catch
+        {
+            return (false, objectId);
+        }
+        finally
+        {
+            ReleaseCom(vals);
         }
     }
 
